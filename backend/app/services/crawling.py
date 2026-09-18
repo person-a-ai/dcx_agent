@@ -5,7 +5,7 @@ import logging
 from datetime import datetime, datetime as dt
 from collections import Counter
 
-from app.services.naver import search_naver_cafe
+from app.services.naver import search_naver_cafe, make_doc_id, hash_author, normalize_post_date
 from app.services.s3 import save_jsonl, load_data, list_objects, delete_object
 from app.utils.text import clean_text
 from app.config import settings
@@ -80,11 +80,11 @@ def crawl_keywords(config: dict) -> int:
                 desc = clean_text(item.get("description", ""))
                 link = item.get("link", "")
                 cafe = item.get("cafename", "")
-                postdate = item.get("postdate", "")
+                postdate = normalize_post_date(item.get("postdate"))
 
                 if postdate and (date_from_dt or date_to_dt):
                     try:
-                        post_dt = dt.strptime(postdate, "%Y%m%d")
+                        post_dt = dt.strptime(postdate, "%Y-%m-%d")
                         if date_from_dt and post_dt < date_from_dt:
                             continue
                         if date_to_dt and post_dt > date_to_dt:
@@ -106,6 +106,7 @@ def crawl_keywords(config: dict) -> int:
                 results.append({
                     "kw": kw, "title": title, "desc": desc,
                     "link": link, "cafe": cafe, "date": postdate,
+                    "doc_id": make_doc_id(link), "author_hash": None, "body": "",
                 })
                 total += 1
                 job_manager.update("crawl", sid, total=total)
@@ -173,11 +174,16 @@ def crawl_keywords(config: dict) -> int:
 
             for cr in crawl_results:
                 cr_url = cr.get("url", "")
-                cr_meta = cr.get("meta", {})
+                cr_meta = dict(cr.get("meta") or {})
+                # Also sanitize older crawler implementations at the storage boundary.
+                raw_author = cr_meta.pop("author", None)
+                author_hash = hash_author(raw_author) if raw_author else cr_meta.get("author_hash")
                 cr_status = cr_meta.get("crawl_status", "failed")
                 if cr_url in link_index:
                     rec = link_index[cr_url]
                     rec["body"] = cr.get("body") or ""
+                    rec["author_hash"] = author_hash
+                    rec["date"] = rec.get("date") or normalize_post_date(cr_meta.get("written_at"))
                     rec["meta"] = cr_meta
                     if cr_status == "success":
                         body_crawled += 1
@@ -190,8 +196,8 @@ def crawl_keywords(config: dict) -> int:
                             like_counts.append(cr_meta["like_count"])
                         if cr_meta.get("board_name"):
                             board_counter[cr_meta["board_name"]] += 1
-                        if cr_meta.get("author"):
-                            authors.add(cr_meta["author"])
+                        if author_hash:
+                            authors.add(author_hash)
                     else:
                         body_failed += 1
 

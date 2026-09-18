@@ -13,6 +13,7 @@ from datetime import datetime
 
 from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig
 from app.config import settings
+from app.services.naver import hash_author
 
 logger = logging.getLogger(__name__)
 
@@ -170,7 +171,7 @@ async def _crawl_single(
         "url": url,
         "body": None,
         "meta": {
-            "author": None,
+            "author_hash": None,
             "written_at": None,
             "view_count": None,
             "comment_count": None,
@@ -226,7 +227,7 @@ async def _crawl_single(
                     body_text = data.get("body") or ""
                     result["body"] = body_text
                     result["meta"] = {
-                        "author": data.get("author"),
+                        "author_hash": hash_author(data.get("author")),
                         "written_at": _parse_date(data.get("date_raw")),
                         "view_count": data.get("view_count"),
                         "comment_count": data.get("comment_count"),

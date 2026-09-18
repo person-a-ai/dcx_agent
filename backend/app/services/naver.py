@@ -1,11 +1,53 @@
 import logging
 import time
+import hashlib
+import os
+from datetime import datetime
 
 import requests
 
 from app.config import settings
 
 logger = logging.getLogger(__name__)
+
+
+def make_doc_id(link: str) -> str:
+    """Stable ID: d_ + full SHA-256 of the exact link's UTF-8 bytes.
+
+    Pure and independent of author salt, collection time, and search keywords.
+    Migration callers must use the stored link without URL normalization.
+    """
+    return "d_" + hashlib.sha256(link.encode("utf-8")).hexdigest()
+
+
+def hash_author(author: str | None) -> str | None:
+    """Pseudonymize an observed author; never infer a missing identity.
+
+    Keep DCX_AUTHOR_SALT stable across runs. The fixed fallback permits existing
+    deployments to run without configuration; set a private salt in production.
+    This four-byte identifier is collision-prone and is not anonymization.
+    """
+    if not author or not author.strip():
+        return None
+    salt = os.environ.get("DCX_AUTHOR_SALT", "dcx-author-v1")
+    return "a_" + hashlib.sha256(f"{salt}:{author}".encode("utf-8")).digest()[:4].hex()
+
+
+def normalize_post_date(value: str | None) -> str | None:
+    """Return a calendar date (YYYY-MM-DD), or None for missing/invalid input."""
+    if not value:
+        return None
+    value = value.strip()
+    for fmt in ("%Y%m%d", "%Y-%m-%d", "%Y.%m.%d. %H:%M",
+                "%Y.%m.%d %H:%M", "%Y.%m.%d.", "%Y.%m.%d"):
+        try:
+            return datetime.strptime(value, fmt).date().isoformat()
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(value).date().isoformat()
+    except ValueError:
+        return None
 
 
 def _total_to_score(total: int) -> int:
