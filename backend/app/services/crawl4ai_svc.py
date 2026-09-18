@@ -240,6 +240,8 @@ async def _crawl_single(
                     }
                 else:
                     # Fallback: use the markdown content from Crawl4AI
+                    # author_hash remains None, but the body may retain an author
+                    # section. CHANGE-001 accepts this limitation to preserve source text.
                     if article_result.markdown and len(article_result.markdown) > 50:
                         result["body"] = article_result.markdown
                         result["meta"]["body_length"] = len(article_result.markdown)

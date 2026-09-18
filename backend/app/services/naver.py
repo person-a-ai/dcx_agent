@@ -25,12 +25,12 @@ def hash_author(author: str | None) -> str | None:
 
     Keep DCX_AUTHOR_SALT stable across runs. The fixed fallback permits existing
     deployments to run without configuration; set a private salt in production.
-    This four-byte identifier is collision-prone and is not anonymization.
+    This eight-byte identifier reduces collisions but is not anonymization.
     """
     if not author or not author.strip():
         return None
     salt = os.environ.get("DCX_AUTHOR_SALT", "dcx-author-v1")
-    return "a_" + hashlib.sha256(f"{salt}:{author}".encode("utf-8")).digest()[:4].hex()
+    return "a_" + hashlib.sha256(f"{salt}:{author}".encode("utf-8")).digest()[:8].hex()
 
 
 def normalize_post_date(value: str | None) -> str | None:

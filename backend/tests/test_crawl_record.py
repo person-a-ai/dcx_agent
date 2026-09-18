@@ -2,7 +2,6 @@ import asyncio
 import copy
 import hashlib
 import importlib
-import json
 import re
 import sys
 from types import ModuleType, SimpleNamespace
@@ -99,11 +98,24 @@ def test_normalize_date(raw, expected):
 
 def test_author_salted_sha256(monkeypatch):
     monkeypatch.setenv("DCX_AUTHOR_SALT", "test-salt")
-    expected = "a_" + hashlib.sha256(("test-salt:" + AUTHOR).encode("utf-8")).digest()[:4].hex()
+    expected = "a_" + hashlib.sha256(("test-salt:" + AUTHOR).encode("utf-8")).digest()[:8].hex()
     assert naver.hash_author(AUTHOR) == expected
-    assert re.fullmatch(r"a_[0-9a-f]{8}", expected)
+    assert re.fullmatch(r"a_[0-9a-f]{16}", naver.hash_author(AUTHOR))
+
+
+def test_author_uses_default_salt_when_unset(monkeypatch):
+    monkeypatch.delenv("DCX_AUTHOR_SALT", raising=False)
+    expected = "a_" + hashlib.sha256(("dcx-author-v1:" + AUTHOR).encode("utf-8")).digest()[:8].hex()
+    assert naver.hash_author(AUTHOR) == expected
+
+
+def test_same_author_changes_hash_with_salt(monkeypatch):
+    monkeypatch.setenv("DCX_AUTHOR_SALT", "test-salt")
+    first = naver.hash_author(AUTHOR)
     monkeypatch.setenv("DCX_AUTHOR_SALT", "different")
-    assert naver.hash_author(AUTHOR) != expected
+    second = naver.hash_author(AUTHOR)
+    assert second == "a_" + hashlib.sha256(("different:" + AUTHOR).encode("utf-8")).digest()[:8].hex()
+    assert first != second
 
 
 @pytest.mark.parametrize("author", [None, "", "   "])
@@ -113,19 +125,24 @@ def test_missing_author(author):
 
 @pytest.mark.parametrize("author", [AUTHOR, None])
 def test_enrichment_preserves_fields_and_drops_raw_author(run_crawl, crawler_service, author):
-    body = "제품에 대한 충분히 긴 원문 본문입니다."
+    body = f"안녕하세요 {AUTHOR}입니다. 제품에 대한 충분히 긴 원문 본문입니다."
+    headings = [f"{AUTHOR}의 후기"]
     crawler_service.crawl_cafe_posts = AsyncMock(return_value=[{
         "url": LINK, "body": body,
-        "meta": {"author": author, "crawl_status": "success", "body_length": len(body), "view_count": 7},
+        "meta": {"author": author, "crawl_status": "success", "body_length": len(body),
+                 "view_count": 7, "headings": headings},
     }])
     record = run_crawl.run("api_crawl4ai")
     assert record["doc_id"] == naver.make_doc_id(LINK)
     assert record["author_hash"] == naver.hash_author(author)
     assert record["date"] == "2026-05-02"
     assert record["body"] == body
+    assert record["meta"]["headings"] == headings
     assert record["meta"]["view_count"] == 7
     assert "author" not in record["meta"]
-    assert AUTHOR not in json.dumps(run_crawl.snapshots, ensure_ascii=False)
+    # CHANGE-001: inspect author metadata fields, not names in source text.
+    assert all("author" not in snapshot and "author" not in snapshot.get("meta", {})
+               for snapshot in run_crawl.snapshots)
     assert all(k in record for k in ("kw", "title", "desc", "link", "cafe", "body"))
     assert any(call.kwargs.get("meta_summary", {}).get("unique_authors") == (1 if author else 0)
                for call in run_crawl.manager.update.call_args_list)
@@ -134,16 +151,20 @@ def test_enrichment_preserves_fields_and_drops_raw_author(run_crawl, crawler_ser
 @pytest.mark.parametrize("author", [AUTHOR, None])
 def test_crawl4ai_extract_hashes_before_return(crawler_service, monkeypatch, author):
     monkeypatch.setattr(crawler_service.asyncio, "sleep", AsyncMock())
+    body = f"안녕하세요 {AUTHOR}입니다. 충분히 긴 게시물 원문 내용입니다."
+    headings = [f"{AUTHOR}의 후기"]
     crawler = SimpleNamespace(arun=AsyncMock(side_effect=[
         SimpleNamespace(js_result=LINK),
-        SimpleNamespace(js_result={"body": "충분히 긴 게시물 원문 내용입니다.", "author": author,
+        SimpleNamespace(js_result={"body": body, "author": author, "headings": headings,
                                    "date_raw": "2026.05.02. 14:32"}),
     ]))
     result = asyncio.run(crawler_service._crawl_single(LINK, crawler, asyncio.Semaphore(1), []))
     assert result["meta"]["crawl_status"] == "success"
     assert result["meta"]["author_hash"] == naver.hash_author(author)
     assert "author" not in result["meta"]
-    assert AUTHOR not in json.dumps(result, ensure_ascii=False)
+    assert "author" not in result
+    assert result["body"] == body
+    assert result["meta"]["headings"] == headings
 
 
 def test_failed_enrichment_keeps_api_record(run_crawl, crawler_service):
@@ -166,7 +187,8 @@ def test_hashed_enrichment_and_date_fallback(run_crawl, crawler_service):
     record = run_crawl.run("api_crawl4ai")
     assert record["author_hash"] == author_hash
     assert record["date"] == "2026-05-02"
-    assert AUTHOR not in json.dumps(run_crawl.snapshots, ensure_ascii=False)
+    assert all("author" not in snapshot and "author" not in snapshot.get("meta", {})
+               for snapshot in run_crawl.snapshots)
 
 
 @pytest.mark.parametrize("postdate", ["20260502", "2026-05-02"])
