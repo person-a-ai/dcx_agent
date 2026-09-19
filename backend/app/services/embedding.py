@@ -1,64 +1,90 @@
-from app.services.s3 import load_data
+from app.services.s3 import load_data, load_json
 from app.services.voyage import get_embeddings
-from app.config import settings
+from app.services import pinecone_svc
 from app.jobs.manager import job_manager
 from app.utils.text import get_text
 
 
+def _sync_known_insights(index, insights: list[dict]) -> int:
+    """Replace the saved declaration's namespace, preserving opaque insight IDs.
+
+    Embed before clearing to preserve the previous baseline on Voyage failure.
+    Namespace replacement is not atomic; callers must wait for this job to finish.
+    """
+    vectors = []
+    for i in range(0, len(insights), 50):
+        batch = insights[i:i + 50]
+        embeddings = get_embeddings([item["text"] for item in batch])
+        if len(embeddings) != len(batch) or any(not any(v != 0 for v in emb) for emb in embeddings):
+            raise ValueError("known_insights embedding failed")
+        vectors.extend({"id": item["id"], "values": emb,
+                        "metadata": {"text": item["text"]}}
+                       for item, emb in zip(batch, embeddings))
+    # Removed insights (including clearing the declaration) must not remain as
+    # stale penalty targets. Avoid deleting a namespace that has never existed.
+    if pinecone_svc.KNOWN_NAMESPACE in index.describe_index_stats()["namespaces"]:
+        index.delete(delete_all=True, namespace=pinecone_svc.KNOWN_NAMESPACE)
+    for i in range(0, len(vectors), 50):
+        index.upsert(vectors=vectors[i:i + 50], namespace=pinecone_svc.KNOWN_NAMESPACE)
+    return len(vectors)
+
+
 def run_embedding(config: dict) -> None:
-    """Mini-RAG: Voyage embeddings -> Pinecone storage."""
+    """STEP 05: embed documents and the session's known-insight baseline."""
     sid = config.get("sid", "s0")
     job_manager.set("embed", sid, {"status": "running", "progress": 0, "phase": "loading"})
 
     try:
-        from pinecone import Pinecone
-
-        pc = Pinecone(api_key=settings.pinecone_api_key)
-
         data = load_data(f"classified/{sid}/relevant_")
         if not data:
             data = load_data(f"preprocessed/{sid}/")
-        if not data:
+        session = load_json(f"sessions/{sid}/session.json") or {}
+        insights = session.get("known_insights", [])
+        if not data and not insights:
             job_manager.set("embed", sid, {"status": "error", "error": "no data"})
             return
 
-        job_manager.update("embed", sid, progress=10, phase="embedding")
-
-        index_name = f"cx-{sid.replace('_', '-').lower()}"[:45]
-        existing = [idx.name for idx in pc.list_indexes()]
-        if index_name not in existing:
-            pc.create_index(
-                name=index_name, dimension=1024, metric="cosine",
-                spec={"serverless": {"cloud": "aws", "region": "us-east-1"}},
-            )
-        index = pc.Index(index_name)
-
-        job_manager.update("embed", sid, progress=20)
-
-        batch_size = 50
-        for i in range(0, len(data), batch_size):
-            batch = data[i : i + batch_size]
-            texts = [get_text(d) for d in batch]
-            embeddings = get_embeddings(texts)
-
+        index = pinecone_svc.get_index(sid, create=True)
+        valid = [d for d in data if isinstance(d.get("doc_id"), str) and d["doc_id"].strip()]
+        skipped_missing = len(data) - len(valid)
+        embedded = skipped_zero = 0
+        job_manager.update("embed", sid, progress=20, phase="embedding",
+                           skipped_missing_doc_id=skipped_missing)
+        for i in range(0, len(valid), 50):
+            batch = valid[i:i + 50]
+            embeddings = get_embeddings([get_text(d) for d in batch])
+            if len(embeddings) != len(batch):
+                raise ValueError("document embedding count mismatch")
             vectors = []
-            for j, (d, emb) in enumerate(zip(batch, embeddings)):
-                if any(v != 0.0 for v in emb):
-                    vectors.append({
-                        "id": f"doc_{i + j}",
-                        "values": emb,
-                        "metadata": {
-                            "title": d.get("title", "")[:200],
-                            "desc": d.get("desc", "")[:500],
-                            "kw": d.get("kw", ""),
-                            "cafe": d.get("cafe", ""),
-                            "cluster": d.get("cluster", -1),
-                        },
-                    })
+            for d, emb in zip(batch, embeddings):
+                if not any(v != 0.0 for v in emb):
+                    skipped_zero += 1
+                    continue
+                # Only facts available at STEP 05. STEP 07/08 derived keys are
+                # added later through update_doc_metadata, never null placeholders.
+                metadata = {
+                    "doc_id": d["doc_id"],
+                    "title": (d.get("title") or "")[:200],
+                    "desc": (d.get("desc") or "")[:500],
+                    "kw": d.get("kw") or "",
+                    "cafe": d.get("cafe") or "",
+                    "cluster": d.get("cluster") if d.get("cluster") is not None else -1,
+                    "date": d.get("date") or "",
+                    "author_hash": d.get("author_hash"),
+                }
+                vectors.append({"id": d["doc_id"], "values": emb,
+                                "metadata": {k: v for k, v in metadata.items() if v is not None}})
             if vectors:
-                index.upsert(vectors=vectors)
-            job_manager.update("embed", sid, progress=20 + int(70 * (i + len(batch)) / len(data)))
+                index.upsert(vectors=vectors, namespace=pinecone_svc.DOCUMENT_NAMESPACE)
+            embedded += len(vectors)
+            job_manager.update("embed", sid, progress=20 + int(70 * (i + len(batch)) / len(valid)))
 
-        job_manager.set("embed", sid, {"status": "done", "progress": 100, "total": len(data), "index": index_name})
+        known_count = _sync_known_insights(index, insights)
+        job_manager.set("embed", sid, {
+            "status": "done", "progress": 100, "total": len(data),
+            "index": pinecone_svc.index_name_for(sid), "embedded": embedded,
+            "skipped_missing_doc_id": skipped_missing, "skipped_zero_vector": skipped_zero,
+            "known_insights_embedded": known_count,
+        })
     except Exception as e:
-        job_manager.set("embed", sid, {"status": "error", "error": str(e)})
+        job_manager.update("embed", sid, status="error", error=str(e))
