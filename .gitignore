@@ -81,3 +81,4 @@ docs/development/*/mockup/assets/
 
 # 하네스 실행 상태 (체크아웃별 런타임)
 .harness/
+.tmp/
