@@ -13,7 +13,7 @@ const GENDERS = ["남성", "여성"];
 function createInsightId(existingIds: Set<string>) {
   let id: string;
   do {
-    const bytes = crypto.getRandomValues(new Uint8Array(4));
+    const bytes = crypto.getRandomValues(new Uint8Array(8));
     id = `ki_${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
   } while (existingIds.has(id));
   return id;

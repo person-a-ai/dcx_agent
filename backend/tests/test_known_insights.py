@@ -5,7 +5,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.routers.sessions import router
+from app.routers.sessions import _normalize_known_insights, router
 from app.services import s3
 
 
@@ -48,7 +48,7 @@ def test_round_trip_and_unknown_fields(client):
 
 def assert_generated_ids(rows):
     ids = [row["id"] for row in rows]
-    assert all(re.fullmatch(r"ki_[0-9a-f]{8}", identifier) for identifier in ids)
+    assert all(re.fullmatch(r"^ki_[0-9a-f]{16}$", identifier) for identifier in ids)
     assert len(ids) == len(set(ids))
 
 
@@ -64,11 +64,11 @@ def test_delete_then_append_keeps_identity(client):
         rows = read(client)["known_insights"]
         assert rows[:-1] == kept
         assert_generated_ids(rows)
-        assert rows[-1]["id"] not in {row["id"] for row in original}
+        assert rows[-1]["id"] not in {row["id"] for row in kept}
 
 
 def test_generated_collision_retries(client, monkeypatch):
-    values = iter(["1234abcd", "1234abcd", "8765abcd"])
+    values = iter(["1234abcd1234abcd", "1234abcd1234abcd", "8765abcd8765abcd"])
     sizes = []
     def token_hex(size):
         sizes.append(size)
@@ -76,20 +76,21 @@ def test_generated_collision_retries(client, monkeypatch):
     monkeypatch.setattr(secrets, "token_hex", token_hex)
     save(client, {"known_insights": [{"text": "첫째"}, {"text": "둘째"}]})
     rows = read(client)["known_insights"]
-    assert [row["id"] for row in rows] == ["ki_1234abcd", "ki_8765abcd"]
+    assert [row["id"] for row in rows] == ["ki_1234abcd1234abcd", "ki_8765abcd8765abcd"]
     assert_generated_ids(rows)
-    assert sizes == [4, 4, 4]
+    assert sizes == [8, 8, 8]
 
 
 def test_client_ids_reserved_before_allocation(client, monkeypatch):
-    values = iter(["1234abcd", "8765abcd"])
+    values = iter(["1234abcd1234abcd", "8765abcd8765abcd", "fedcba98fedcba98"])
     monkeypatch.setattr(secrets, "token_hex", lambda size: next(values))
     supplied = [{"id": "ki_01", "text": "레거시"},
-                {"id": "ki_1234abcd", "text": "새 형식"},
-                {"id": "", "text": "빈 문자열 id도 보존"}]
+                {"id": "ki_1234abcd1234abcd", "text": "새 형식"},
+                {"id": "", "text": "빈 문자열 id 발급"}]
     save(client, {"known_insights": [{"text": "발급"}, *supplied]})
     rows = read(client)["known_insights"]
-    assert rows == [{"id": "ki_8765abcd", "text": "발급"}, *supplied]
+    assert rows == [{"id": "ki_8765abcd8765abcd", "text": "발급"}, *supplied[:2],
+                    {"id": "ki_fedcba98fedcba98", "text": "빈 문자열 id 발급"}]
     save(client, {"known_insights": rows})
     assert read(client)["known_insights"] == rows
 
@@ -144,8 +145,8 @@ def test_legacy_key_round_trips_as_unknown_data(client, legacy_value):
     assert read(client) == saved
 
 
-@pytest.mark.parametrize("identifier", [None, 3, False, [], {}])
-def test_non_string_id_is_allocated(client, identifier):
+@pytest.mark.parametrize("identifier", [None, 3, False, [], {}, "", " ", " \n\t "])
+def test_missing_or_blank_id_is_allocated(client, identifier):
     save(client, {"known_insights": [{"id": identifier, "text": "사실"}]})
     rows = read(client)["known_insights"]
     assert rows[0]["text"] == "사실"
@@ -153,18 +154,18 @@ def test_non_string_id_is_allocated(client, identifier):
 
 
 def test_duplicate_ids_preserve_first_and_reissue_later(client, monkeypatch):
-    values = iter(["1234abcd", "8765abcd", "fedcba98"])
+    values = iter(["1234abcd1234abcd", "8765abcd8765abcd", "fedcba98fedcba98"])
     monkeypatch.setattr(secrets, "token_hex", lambda size: next(values))
     rows = [{"id": "custom", "text": "첫째"}, {"id": "custom", "text": "둘째"},
-            {"id": "ki_1234abcd", "text": "셋째"}, {"id": "four", "text": "넷째"},
+            {"id": "ki_1234abcd1234abcd", "text": "셋째"}, {"id": "four", "text": "넷째"},
             {"text": "다섯째"}]
     result = save(client, {"known_insights": rows})
     assert result["warnings"] == [
         {"code": "known_insight_duplicate_id", "index": 1, "id": "custom"},
     ]
     saved = read(client)["known_insights"]
-    assert saved == [rows[0], {"id": "ki_8765abcd", "text": "둘째"},
-                     *rows[2:4], {"id": "ki_fedcba98", "text": "다섯째"}]
+    assert saved == [rows[0], {"id": "ki_8765abcd8765abcd", "text": "둘째"},
+                     *rows[2:4], {"id": "ki_fedcba98fedcba98", "text": "다섯째"}]
     assert len({row["id"] for row in saved}) == len(saved)
     save(client, {"known_insights": saved})
     assert read(client)["known_insights"] == saved
@@ -183,3 +184,21 @@ def test_missing_key_does_not_read_previous_session(client, monkeypatch):
         pytest.fail("Missing known_insights must not read the previous session")
     monkeypatch.setattr("app.routers.sessions.load_json", unexpected_read)
     assert save(client, {"other": True}) == {"status": "saved", "warnings": []}
+
+
+def test_allocation_collision_limit(monkeypatch):
+    calls = 0
+
+    def token_hex(size):
+        nonlocal calls
+        calls += 1
+        if calls > 1000:
+            pytest.fail("Allocation exceeded 1000 attempts without raising")
+        return "1234abcd1234abcd"
+
+    monkeypatch.setattr(secrets, "token_hex", token_hex)
+    with pytest.raises(RuntimeError, match="Unable to allocate known insight ID after 1000 attempts"):
+        _normalize_known_insights({"known_insights": [
+            {"text": "발급"}, {"id": "ki_1234abcd1234abcd", "text": "예약"},
+        ]})
+    assert calls == 1000

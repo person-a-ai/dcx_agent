@@ -19,19 +19,24 @@ def _normalize_known_insights(data: dict) -> tuple[dict, list[dict]]:
         warnings.append({"code": "known_insights_invalid_type"})
         incoming = []
 
-    # Reserve all client IDs up front, including those appearing after a row
+    # Uniqueness is guaranteed within this request and against existing items
+    # when the client sends the full current list. Retired IDs and IDs across
+    # requests are not tracked; their collision risk is accepted probabilistically
+    # with 64-bit random IDs.
+    # Reserve all nonblank client IDs up front, including those appearing after a row
     # that needs an ID, so the first supplied occurrence is always preserved.
     reserved_ids = {
         item["id"] for item in incoming
-        if isinstance(item, dict) and isinstance(item.get("id"), str)
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
     }
 
     def allocate_id():
-        while True:
-            identifier = "ki_" + secrets.token_hex(4)
+        for _ in range(1000):
+            identifier = "ki_" + secrets.token_hex(8)
             if identifier not in reserved_ids:
                 reserved_ids.add(identifier)
                 return identifier
+        raise RuntimeError("Unable to allocate known insight ID after 1000 attempts")
 
     normalized = []
     seen_ids = set()
@@ -43,7 +48,7 @@ def _normalize_known_insights(data: dict) -> tuple[dict, list[dict]]:
         if not text:
             continue
         row = {**item, "text": text}
-        if not isinstance(row.get("id"), str):
+        if not isinstance(row.get("id"), str) or not row["id"].strip():
             row["id"] = allocate_id()
         elif row["id"] in seen_ids:
             warnings.append({"code": "known_insight_duplicate_id", "index": index, "id": row["id"]})
