@@ -1,0 +1,62 @@
+"""Offline SDK contract checks; deliberately fail if the real SDK is missing.
+
+These inspect the installed SDK, without replacing it with a fake client or
+creating a connection. Signature binding checks call syntax, not server-side
+validation (in particular, acceptance of the serverless spec dictionary).
+"""
+
+import inspect
+from typing import get_type_hints
+
+import pytest
+
+
+def test_pinecone_import():
+    from pinecone import Pinecone
+
+    assert callable(Pinecone)
+
+
+@pytest.mark.parametrize(
+    "owner, method, args, kwargs",
+    [
+        ("Pinecone", None, (), {"api_key": "offline-test-key"}),
+        ("Pinecone", "list_indexes", (), {}),
+        ("Pinecone", "create_index", (), {
+            "name": "cx-test", "dimension": 1024, "metric": "cosine",
+            "spec": {"serverless": {"cloud": "aws", "region": "us-east-1"}},
+        }),
+        ("Pinecone", "Index", ("cx-test",), {}),
+        ("Index", "upsert", (), {
+            "vectors": [{"id": "doc-1", "values": [1.0]}], "namespace": "",
+        }),
+        ("Index", "update", (), {
+            "id": "doc-1", "set_metadata": {"cluster_id": "c1"}, "namespace": "",
+        }),
+        ("Index", "describe_index_stats", (), {}),
+        ("Index", "query", (), {
+            "vector": [1.0], "top_k": 10, "include_metadata": True,
+            "namespace": "", "filter": {"cluster_id": {"$eq": "c1"}},
+        }),
+        ("Index", "delete", (), {"delete_all": True, "namespace": "known_insights"}),
+    ],
+)
+def test_sdk_call_signatures(owner, method, args, kwargs):
+    import pinecone
+
+    sdk_class = getattr(pinecone, owner)
+    target = getattr(sdk_class, method) if method else sdk_class
+    assert callable(target)
+    # Bind an unbound method's self without constructing a network client.
+    positional = (object(), *args) if method else args
+    inspect.signature(target).bind(*positional, **kwargs)
+
+
+def test_stats_return_type_supports_namespace_subscription():
+    from pinecone import Index
+
+    # Follow the actual method's annotation instead of importing a model from
+    # a guessed, version-specific internal SDK path.
+    response_type = get_type_hints(Index.describe_index_stats)["return"]
+    response = response_type(namespaces={})
+    assert response["namespaces"] == {}

@@ -5,7 +5,7 @@ boto3
 numpy
 requests
 voyageai
-pinecone-client
+pinecone
 scikit-learn
 gunicorn
 crawl4ai
