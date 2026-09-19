@@ -38,7 +38,9 @@ def test_pinecone_import():
             "vector": [1.0], "top_k": 10, "include_metadata": True,
             "namespace": "", "filter": {"cluster_id": {"$eq": "c1"}},
         }),
-        ("Index", "delete", (), {"delete_all": True, "namespace": "known_insights"}),
+        ("Index", "delete", (), {"ids": ["old"], "namespace": "known_insights"}),
+        ("Index", "list", (), {"prefix": "doc_", "namespace": ""}),
+        ("Index", "fetch", (), {"ids": ["doc-1"], "namespace": ""}),
     ],
 )
 def test_sdk_call_signatures(owner, method, args, kwargs):
@@ -60,3 +62,12 @@ def test_stats_return_type_supports_namespace_subscription():
     response_type = get_type_hints(Index.describe_index_stats)["return"]
     response = response_type(namespaces={})
     assert response["namespaces"] == {}
+
+
+@pytest.mark.parametrize("identifier", ["고객통찰", "café", "😀"])
+def test_real_sdk_rejects_non_ascii_vector_ids(identifier):
+    from pinecone._internal.vector_factory import VectorFactory
+    from pinecone._internal.vector_factory import PineconeValueError
+    with pytest.raises(PineconeValueError, match="ASCII"):
+        VectorFactory.build({"id": identifier, "values": [1.0, 0.0]})
+    assert VectorFactory.build({"id": "opaque/id", "values": [1.0]}).id == "opaque/id"

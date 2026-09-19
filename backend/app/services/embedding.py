@@ -1,3 +1,5 @@
+import re
+
 from app.services.s3 import load_data, load_json
 from app.services.voyage import get_embeddings
 from app.services import pinecone_svc
@@ -6,11 +8,13 @@ from app.utils.text import get_text
 
 
 def _sync_known_insights(index, insights: list[dict]) -> int:
-    """Replace the saved declaration's namespace, preserving opaque insight IDs.
+    """Upsert before removing stale IDs; failures leave an incomplete marker.
 
-    Embed before clearing to preserve the previous baseline on Voyage failure.
-    Namespace replacement is not atomic; callers must wait for this job to finish.
+    This is not an atomic replacement. Serialize writers for each session and
+    only rank after completion; Pinecone visibility can lag acknowledged writes.
     """
+    pinecone_svc.mark_known_baseline(index, "incomplete")
+    old_ids = pinecone_svc.known_ids(index)
     vectors = []
     for i in range(0, len(insights), 50):
         batch = insights[i:i + 50]
@@ -20,12 +24,12 @@ def _sync_known_insights(index, insights: list[dict]) -> int:
         vectors.extend({"id": item["id"], "values": emb,
                         "metadata": {"text": item["text"]}}
                        for item, emb in zip(batch, embeddings))
-    # Removed insights (including clearing the declaration) must not remain as
-    # stale penalty targets. Avoid deleting a namespace that has never existed.
-    if pinecone_svc.KNOWN_NAMESPACE in index.describe_index_stats()["namespaces"]:
-        index.delete(delete_all=True, namespace=pinecone_svc.KNOWN_NAMESPACE)
     for i in range(0, len(vectors), 50):
         index.upsert(vectors=vectors[i:i + 50], namespace=pinecone_svc.KNOWN_NAMESPACE)
+    stale = sorted(old_ids - {v["id"] for v in vectors})
+    for i in range(0, len(stale), 1000):
+        index.delete(ids=stale[i:i + 1000], namespace=pinecone_svc.KNOWN_NAMESPACE)
+    pinecone_svc.mark_known_baseline(index, "complete", len(vectors))
     return len(vectors)
 
 
@@ -38,10 +42,12 @@ def run_embedding(config: dict) -> None:
         data = load_data(f"classified/{sid}/relevant_")
         if not data:
             data = load_data(f"preprocessed/{sid}/")
-        session = load_json(f"sessions/{sid}/session.json") or {}
-        insights = session.get("known_insights", [])
-        if not data and not insights:
-            job_manager.set("embed", sid, {"status": "error", "error": "no data"})
+        session = load_json(f"sessions/{sid}/session.json")
+        has_declaration = session is not None and "known_insights" in session
+        insights = session["known_insights"] if has_declaration else []
+        skipped = {"known_insights_skipped": "session_unreadable"} if session is None else {}
+        if not data and not has_declaration:
+            job_manager.set("embed", sid, {"status": "error", "error": "no data", **skipped})
             return
 
         index = pinecone_svc.get_index(sid, create=True)
@@ -79,12 +85,20 @@ def run_embedding(config: dict) -> None:
             embedded += len(vectors)
             job_manager.update("embed", sid, progress=20 + int(70 * (i + len(batch)) / len(valid)))
 
-        known_count = _sync_known_insights(index, insights)
+        # Only after every document upsert succeeded; keep unrelated doc_* IDs.
+        if embedded:
+            legacy = [id for page in index.list(prefix="doc_", namespace=pinecone_svc.DOCUMENT_NAMESPACE)
+                      for id in page if re.fullmatch(r"doc_\d+", id)]
+            for i in range(0, len(legacy), 1000):
+                index.delete(ids=legacy[i:i + 1000], namespace=pinecone_svc.DOCUMENT_NAMESPACE)
+
+        known_result = ({"known_insights_embedded": _sync_known_insights(index, insights)}
+                        if has_declaration else skipped)
         job_manager.set("embed", sid, {
             "status": "done", "progress": 100, "total": len(data),
             "index": pinecone_svc.index_name_for(sid), "embedded": embedded,
             "skipped_missing_doc_id": skipped_missing, "skipped_zero_vector": skipped_zero,
-            "known_insights_embedded": known_count,
+            **known_result,
         })
     except Exception as e:
         job_manager.update("embed", sid, status="error", error=str(e))

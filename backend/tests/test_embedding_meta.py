@@ -16,20 +16,34 @@ class FakeIndex:
     def upsert(self, vectors, namespace=""):
         rows = self.namespaces.setdefault(namespace, {})
         for vector in vectors:
+            assert vector["id"].isascii(), "Vector ID must contain only ASCII characters"
             assert all(value is not None for value in vector["metadata"].values())
             rows[vector["id"]] = deepcopy(vector)
 
     def update(self, id, set_metadata, namespace=""):
         assert all(value is not None for value in set_metadata.values())
-        self.namespaces[namespace][id]["metadata"].update(set_metadata)
+        if id in self.namespaces.get(namespace, {}):
+            self.namespaces[namespace][id]["metadata"].update(set_metadata)
 
     def describe_index_stats(self):
         return {"namespaces": {key: {"vector_count": len(rows)}
                                for key, rows in self.namespaces.items() if rows}}
 
-    def delete(self, delete_all=False, namespace=""):
-        assert delete_all
-        self.namespaces.pop(namespace, None)
+    def list(self, prefix="", namespace=""):
+        ids = sorted(id for id in self.namespaces.get(namespace, {}) if id.startswith(prefix))
+        for i in range(0, len(ids), 2):
+            yield ids[i:i + 2]
+
+    def fetch(self, ids, namespace=""):
+        return {"vectors": {id: deepcopy(self.namespaces[namespace][id])
+                            for id in ids if id in self.namespaces.get(namespace, {})}}
+
+    def delete(self, ids=None, delete_all=False, namespace=""):
+        if delete_all:
+            self.namespaces.pop(namespace, None)
+            return
+        for id in ids or []:
+            self.namespaces.get(namespace, {}).pop(id, None)
 
     def query(self, vector, top_k, include_metadata=False, namespace="", filter=None):
         matches = []
@@ -142,12 +156,15 @@ def test_known_namespace_isolation_opaque_ids_and_removed_insights(env):
                                                             ([0., 1.], 0.), ([3., 4.], .6)])
 def test_max_sim_to_known_range_and_negative_clipping(env, vector, expected):
     env.index.upsert([{"id": "ki", "values": [1., 0.], "metadata": {}}], namespace="known_insights")
+    pinecone_svc.mark_known_baseline(env.index, "complete", 1)
     result = pinecone_svc.max_sim_to_known(vector, "t4")
     assert 0.0 <= result <= 1.0
     assert result == pytest.approx(expected)
 
 
 def test_qa_edge_002_empty_known_zero_penalty_quality_equals_relevance(env):
+    env.session = {"known_insights": []}
+    run(env)
     similarity = pinecone_svc.max_sim_to_known([1., 0.], "t4")
     assert similarity == 0.0
     # QA-EDGE-002: no known penalty; with rarity bonus inactive quality == relevance.
@@ -170,7 +187,9 @@ def test_failed_known_embedding_preserves_previous_baseline(env, monkeypatch):
     monkeypatch.setattr(embedding, "get_embeddings", lambda texts: [[0., 0.] for _ in texts])
     embedding.run_embedding({"sid": "t4"})
     assert job_manager.get("embed", "t4")["status"] == "error"
-    assert env.index.namespaces == before
+    assert env.index.namespaces["known_insights"] == before["known_insights"]
+    with pytest.raises(ValueError, match="baseline"):
+        pinecone_svc.max_sim_to_known([1., 0.], "t4")
 
 
 def test_patch_omits_none_and_rejects_changed_identity(env):
@@ -187,7 +206,147 @@ def test_known_similarity_takes_maximum_and_does_not_hide_index_errors(env, monk
         {"id": "opposite", "values": [-1., 0.], "metadata": {}},
         {"id": "near", "values": [3., 4.], "metadata": {}},
     ], namespace="known_insights")
+    pinecone_svc.mark_known_baseline(env.index, "complete", 2)
     assert pinecone_svc.max_sim_to_known([1., 0.], "t4") == pytest.approx(.6)
     monkeypatch.setattr(pinecone_svc, "get_index", lambda sid: None)
     with pytest.raises(ValueError, match="index not found"):
         pinecone_svc.max_sim_to_known([1., 0.], "t4")
+
+
+def test_t4c_upsert_failure_preserves_baseline(env, monkeypatch):
+    env.session = {"known_insights": [{"id": "old", "text": "old"}]}
+    run(env)
+    old = deepcopy(env.index.namespaces["known_insights"])
+    original = env.index.upsert
+    def fail(vectors, namespace=""):
+        if namespace == "known_insights":
+            raise RuntimeError("upsert failed")
+        return original(vectors, namespace)
+    monkeypatch.setattr(env.index, "upsert", fail)
+    env.session = {"known_insights": [{"id": "new", "text": "new"}]}
+    embedding.run_embedding({"sid": "t4"})
+    assert job_manager.get("embed", "t4")["status"] == "error"
+    assert env.index.namespaces.get("known_insights", {}) == old
+    with pytest.raises(ValueError, match="baseline"):
+        pinecone_svc.max_sim_to_known([1., 0.], "t4")
+
+
+@pytest.mark.parametrize("session", [None, {}])
+def test_t4c_unreadable_or_missing_preserves_baseline(env, session):
+    env.data = [doc()]
+    env.session = {"known_insights": [{"id": "old", "text": "old"}]}
+    run(env)
+    before = deepcopy(env.index.namespaces)
+    env.session = session
+    status = run(env)
+    assert env.index.namespaces == before
+    if session is None:
+        assert status["known_insights_skipped"] == "session_unreadable"
+
+
+def test_t4c_legacy_cleanup(env):
+    env.index.upsert([{"id": id, "values": [1., 0.], "metadata": {}}
+                      for id in ["doc_0", "doc_123", "doc_other", "doc_1x"]])
+    env.data = [doc()]
+    run(env)
+    assert set(env.index.namespaces[""]) == {"d_1", "doc_other", "doc_1x"}
+
+
+@pytest.mark.parametrize("left,right", [("A", "a"), ("a_b", "a-b"),
+                                        ("a" * 42 + "1", "a" * 42 + "2")])
+def test_t4c_index_name_collision(left, right):
+    assert pinecone_svc.index_name_for(left) != pinecone_svc.index_name_for(right)
+    assert len(pinecone_svc.index_name_for(left)) <= 45
+    assert pinecone_svc.index_name_for("simple-id") == "cx-simple-id"
+
+
+def test_t4c_missing_patch_is_reported(env):
+    with pytest.raises(ValueError, match="d_missing"):
+        pinecone_svc.update_doc_metadata("t4", "d_missing", {"band": "core"})
+
+
+def test_t4c_uninitialized_baseline_rejected(env):
+    with pytest.raises(ValueError, match="baseline"):
+        pinecone_svc.max_sim_to_known([1., 0.], "t4")
+
+
+def test_t4c_document_failure_keeps_legacy(env, monkeypatch):
+    env.index.upsert([{"id": "doc_0", "values": [1., 0.], "metadata": {}}])
+    env.data = [doc()]
+    def fail(*args, **kwargs):
+        raise RuntimeError("document upsert failed")
+    monkeypatch.setattr(env.index, "upsert", fail)
+    embedding.run_embedding({"sid": "t4"})
+    assert job_manager.get("embed", "t4")["status"] == "error"
+    assert "doc_0" in env.index.namespaces[""]
+
+
+def test_t4c_fake_rejects_non_ascii():
+    with pytest.raises(AssertionError, match="ASCII"):
+        FakeIndex().upsert([{"id": "고객통찰", "values": [1.], "metadata": {}}])
+
+
+def test_t4c_replacement_order_and_delete_failure(env, monkeypatch):
+    env.session = {"known_insights": [{"id": "old", "text": "old"}]}
+    run(env)
+    def fail(ids=None, namespace="", **kwargs):
+        assert set(env.index.namespaces["known_insights"]) == {"old", "new"}
+        assert ids == ["old"]
+        raise RuntimeError("delete failed")
+    monkeypatch.setattr(env.index, "delete", fail)
+    env.session = {"known_insights": [{"id": "new", "text": "new"}]}
+    embedding.run_embedding({"sid": "t4"})
+    assert job_manager.get("embed", "t4")["status"] == "error"
+    with pytest.raises(ValueError, match="baseline"):
+        pinecone_svc.max_sim_to_known([1., 0.], "t4")
+
+
+def test_t4c_nonempty_replacement_removes_only_stale_ids(env):
+    env.session = {"known_insights": [{"id": id, "text": id} for id in ["a", "b", "c"]]}
+    run(env)
+    env.session = {"known_insights": [{"id": id, "text": id} for id in ["b", "new"]]}
+    run(env)
+    assert set(env.index.namespaces["known_insights"]) == {"b", "new"}
+    assert pinecone_svc.max_sim_to_known([1., 0.], "t4") == 1.
+
+
+def test_t4c_completed_nonempty_but_missing_vectors_rejected(env):
+    pinecone_svc.mark_known_baseline(env.index, "complete", 1)
+    with pytest.raises(ValueError, match="baseline"):
+        pinecone_svc.max_sim_to_known([1., 0.], "t4")
+
+
+@pytest.mark.parametrize("failure", ["second_batch", "completion_marker"])
+def test_t4c_partial_write_failure_is_not_readable(env, monkeypatch, failure):
+    env.session = {"known_insights": [{"id": "old", "text": "old"}]}
+    run(env)
+    original = env.index.upsert
+    calls = 0
+    def upsert(vectors, namespace=""):
+        nonlocal calls
+        if namespace == "known_insights":
+            calls += 1
+            if failure == "second_batch" and calls == 2:
+                raise RuntimeError("second batch failed")
+        if (failure == "completion_marker" and namespace == pinecone_svc.KNOWN_STATE_NAMESPACE
+                and vectors[0]["metadata"]["state"] == "complete"):
+            raise RuntimeError("completion marker failed")
+        return original(vectors, namespace)
+    monkeypatch.setattr(env.index, "upsert", upsert)
+    env.session = {"known_insights": [{"id": f"new{i}", "text": "new"} for i in range(51)]}
+    embedding.run_embedding({"sid": "t4"})
+    assert job_manager.get("embed", "t4")["status"] == "error"
+    if failure == "second_batch":
+        assert "old" in env.index.namespaces["known_insights"]
+    with pytest.raises(ValueError, match="baseline"):
+        pinecone_svc.max_sim_to_known([1., 0.], "t4")
+
+
+def test_t4c_missing_patch_collects_all_ids(env):
+    env.data = [doc()]
+    run(env)
+    with pytest.raises(ValueError) as exc:
+        pinecone_svc.update_doc_metadata_batch("t4", [
+            (id, {"band": "core"}) for id in ["missing1", "d_1", "missing2"]])
+    assert "missing1" in str(exc.value) and "missing2" in str(exc.value)
+    assert env.index.namespaces[""]["d_1"]["metadata"]["band"] == "core"

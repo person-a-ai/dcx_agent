@@ -5,7 +5,7 @@ boto3
 numpy
 requests
 voyageai
-pinecone
+pinecone>=10,<11
 scikit-learn
 gunicorn
 crawl4ai

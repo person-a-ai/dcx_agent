@@ -28,6 +28,7 @@ def _normalize_known_insights(data: dict) -> tuple[dict, list[dict]]:
     reserved_ids = {
         item["id"] for item in incoming
         if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
+        and item["id"].isascii()
     }
 
     def allocate_id():
@@ -48,7 +49,10 @@ def _normalize_known_insights(data: dict) -> tuple[dict, list[dict]]:
         if not text:
             continue
         row = {**item, "text": text}
-        if not isinstance(row.get("id"), str) or not row["id"].strip():
+        if isinstance(row.get("id"), str) and not row["id"].isascii():
+            warnings.append({"code": "known_insight_non_ascii_id", "index": index, "id": row["id"]})
+            row["id"] = allocate_id()
+        elif not isinstance(row.get("id"), str) or not row["id"].strip():
             row["id"] = allocate_id()
         elif row["id"] in seen_ids:
             warnings.append({"code": "known_insight_duplicate_id", "index": index, "id": row["id"]})

@@ -202,3 +202,12 @@ def test_allocation_collision_limit(monkeypatch):
             {"text": "발급"}, {"id": "ki_1234abcd1234abcd", "text": "예약"},
         ]})
     assert calls == 1000
+
+
+@pytest.mark.parametrize("identifier", ["고객통찰", "café", "😀", "\u3000"])
+def test_t4c_non_ascii_id_reissued(client, identifier):
+    result = save(client, {"known_insights": [{"id": identifier, "text": "고객 원문"}]})
+    rows = read(client)["known_insights"]
+    assert_generated_ids(rows)
+    assert rows[0]["text"] == "고객 원문"
+    assert {"code": "known_insight_non_ascii_id", "index": 0, "id": identifier} in result["warnings"]

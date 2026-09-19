@@ -1,14 +1,34 @@
 from collections.abc import Iterable
+import hashlib
+import re
 
 from app.config import settings
 from app.services.voyage import get_embeddings
 
 DOCUMENT_NAMESPACE = ""  # Preserve searches against existing document vectors.
 KNOWN_NAMESPACE = "known_insights"
+KNOWN_STATE_NAMESPACE = "known_insights_state"
+KNOWN_STATE_ID = "baseline"
 
 
 def index_name_for(sid: str) -> str:
-    return f"cx-{sid.replace('_', '-').lower()}"[:45]
+    normalized = re.sub(r"[^a-z0-9-]", "-", sid.lower()).strip("-") or "session"
+    name = f"cx-{normalized}"
+    if normalized != sid or len(name) > 45:
+        return f"{name[:36].rstrip('-')}-{hashlib.sha256(sid.encode()).hexdigest()[:8]}"
+    return name
+
+
+def known_ids(index) -> set[str]:
+    return {id for page in index.list(prefix="", namespace=KNOWN_NAMESPACE) for id in page}
+
+
+def mark_known_baseline(index, state: str, count: int = 0) -> None:
+    # Separate namespace prevents this control vector from affecting similarities.
+    # All indexes created here use 1024 dimensions.
+    index.upsert(vectors=[{"id": KNOWN_STATE_ID, "values": [1.0] + [0.0] * 1023,
+                           "metadata": {"state": state, "count": count}}],
+                 namespace=KNOWN_STATE_NAMESPACE)
 
 
 def get_index(sid: str, create: bool = False):
@@ -54,6 +74,14 @@ def update_doc_metadata_batch(sid: str, updates: Iterable[tuple[str, dict]]) -> 
         raise ValueError(f"Pinecone index not found for {sid}")
     for doc_id, patch in patches:
         index.update(id=doc_id, set_metadata=patch, namespace=DOCUMENT_NAMESPACE)
+    missing = set()
+    ids = list(dict.fromkeys(doc_id for doc_id, _ in patches))
+    for i in range(0, len(ids), 100):
+        batch = ids[i:i + 100]
+        fetched = index.fetch(ids=batch, namespace=DOCUMENT_NAMESPACE)["vectors"]
+        missing.update(set(batch) - set(fetched))
+    if missing:
+        raise ValueError(f"Document vectors missing after metadata update: {sorted(missing)}")
 
 
 def search_similar(
@@ -85,13 +113,22 @@ def search_similar(
 def max_sim_to_known(doc_vector: list[float], sid: str) -> float:
     """Maximum cosine against known insights, clipped to [0, 1].
 
-    Empty known namespaces return zero. Infrastructure errors propagate rather
-    than silently disabling the penalty. Ranking itself belongs to STEP 09.
+    Only a completed empty declaration returns zero without querying. Missing
+    or incomplete state fails closed. Ranking itself belongs to STEP 09.
     """
     index = get_index(sid)
     if index is None:
         raise ValueError(f"Pinecone index not found for {sid}")
+    marker = index.fetch(ids=[KNOWN_STATE_ID], namespace=KNOWN_STATE_NAMESPACE)["vectors"].get(KNOWN_STATE_ID)
+    metadata = marker["metadata"] if marker else {}
+    count = metadata.get("count")
+    if metadata.get("state") != "complete" or not isinstance(count, (int, float)) or count < 0:
+        raise ValueError("Known insight baseline is missing or incomplete")
+    if len(known_ids(index)) != count:
+        raise ValueError("Known insight baseline count mismatch")
+    if count == 0:
+        return 0.0
     results = index.query(vector=doc_vector, top_k=1, namespace=KNOWN_NAMESPACE)
     if not results.matches:
-        return 0.0
+        raise ValueError("Known insight baseline query returned no matches")
     return max(0.0, min(1.0, float(results.matches[0].score)))
