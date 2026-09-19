@@ -1,6 +1,9 @@
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 import hashlib
 import re
+import time
+from typing import Any
 
 from app.config import settings
 from app.services.voyage import get_embeddings
@@ -12,15 +15,22 @@ KNOWN_STATE_ID = "baseline"
 
 
 def index_name_for(sid: str) -> str:
+    """Preserve lossless names; isolate lossy names with a hash prefix.
+
+    CHANGE-005 migration: sessions with changed names (uppercase, underscores,
+    or >42 characters) must re-embed under the new name; manually retire the old
+    index. Baselines without a marker require STEP 05 again. Legacy doc_N vectors
+    are cleaned automatically by STEP 05 after successful document upserts.
+    """
     normalized = re.sub(r"[^a-z0-9-]", "-", sid.lower()).strip("-") or "session"
     name = f"cx-{normalized}"
     if normalized != sid or len(name) > 45:
-        return f"{name[:36].rstrip('-')}-{hashlib.sha256(sid.encode()).hexdigest()[:8]}"
+        return f"cxh-{hashlib.sha256(sid.encode()).hexdigest()[:8]}-{normalized[:32].rstrip('-')}"
     return name
 
 
 def known_ids(index) -> set[str]:
-    return {id for page in index.list(prefix="", namespace=KNOWN_NAMESPACE) for id in page}
+    return {item.id for page in index.list(prefix="", namespace=KNOWN_NAMESPACE) for item in page}
 
 
 def mark_known_baseline(index, state: str, count: int = 0) -> None:
@@ -110,12 +120,26 @@ def search_similar(
         return []
 
 
-def max_sim_to_known(doc_vector: list[float], sid: str) -> float:
-    """Maximum cosine against known insights, clipped to [0, 1].
+@dataclass(frozen=True)
+class ValidatedKnownBaseline:
+    index: Any
+    count: int
 
-    Only a completed empty declaration returns zero without querying. Missing
-    or incomplete state fails closed. Ranking itself belongs to STEP 09.
+
+def validate_known_baseline(
+    sid: str, *, retries: int = 3, retry_interval: float = 0.1,
+    sleep: Callable[[float], None] | None = None,
+) -> ValidatedKnownBaseline:
+    """Validate once before a STEP 09 query loop; reuse the returned handle.
+
+    Retry count visibility mismatches (including declared zero) three times by
+    default. Inject sleep to avoid real waits in tests. SDK errors propagate.
+    This is not a snapshot: serialize session writers through the query loop
+    and validate again after any baseline replacement.
     """
+    if retries < 0 or retry_interval < 0:
+        raise ValueError("retry settings must be nonnegative")
+    wait = time.sleep if sleep is None else sleep
     index = get_index(sid)
     if index is None:
         raise ValueError(f"Pinecone index not found for {sid}")
@@ -124,11 +148,31 @@ def max_sim_to_known(doc_vector: list[float], sid: str) -> float:
     count = metadata.get("count")
     if metadata.get("state") != "complete" or not isinstance(count, (int, float)) or count < 0:
         raise ValueError("Known insight baseline is missing or incomplete")
-    if len(known_ids(index)) != count:
-        raise ValueError("Known insight baseline count mismatch")
-    if count == 0:
+    for attempt in range(retries + 1):
+        if len(known_ids(index)) == count:
+            return ValidatedKnownBaseline(index=index, count=int(count))
+        if attempt < retries:
+            wait(retry_interval)
+    raise ValueError("Known insight baseline count mismatch")
+
+
+def query_known_similarity(doc_vector: list[float], baseline: ValidatedKnownBaseline) -> float:
+    """Query a validated baseline without client creation or validation reads."""
+    if baseline.count == 0:
         return 0.0
-    results = index.query(vector=doc_vector, top_k=1, namespace=KNOWN_NAMESPACE)
+    results = baseline.index.query(vector=doc_vector, top_k=1, namespace=KNOWN_NAMESPACE)
     if not results.matches:
         raise ValueError("Known insight baseline query returned no matches")
     return max(0.0, min(1.0, float(results.matches[0].score)))
+
+
+def max_sim_to_known(doc_vector: list[float], sid: str) -> float:
+    """Validate and return maximum cosine clipped to [0, 1]; STEP 09 ranks.
+
+    Only a completed empty declaration returns zero without querying. Missing
+    or incomplete state fails closed. Pinecone search visibility can lag writes:
+    changing text under the same IDs can score against the OLD baseline even
+    when marker and count agree. CHANGE-005 accepts this; per-query vector reads
+    are deliberately excluded because of their round-trip cost.
+    """
+    return query_known_similarity(doc_vector, validate_known_baseline(sid))

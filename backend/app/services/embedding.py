@@ -12,6 +12,9 @@ def _sync_known_insights(index, insights: list[dict]) -> int:
 
     This is not an atomic replacement. Serialize writers for each session and
     only rank after completion; Pinecone visibility can lag acknowledged writes.
+    Even after marker/count agree, edits under the same IDs may still score
+    against old text/vectors. CHANGE-005 accepts this delay; do not add per-query
+    vector reads to prove freshness because of their round-trip cost.
     """
     pinecone_svc.mark_known_baseline(index, "incomplete")
     old_ids = pinecone_svc.known_ids(index)
@@ -87,8 +90,8 @@ def run_embedding(config: dict) -> None:
 
         # Only after every document upsert succeeded; keep unrelated doc_* IDs.
         if embedded:
-            legacy = [id for page in index.list(prefix="doc_", namespace=pinecone_svc.DOCUMENT_NAMESPACE)
-                      for id in page if re.fullmatch(r"doc_\d+", id)]
+            legacy = [item.id for page in index.list(prefix="doc_", namespace=pinecone_svc.DOCUMENT_NAMESPACE)
+                      for item in page if re.fullmatch(r"doc_\d+", item.id)]
             for i in range(0, len(legacy), 1000):
                 index.delete(ids=legacy[i:i + 1000], namespace=pinecone_svc.DOCUMENT_NAMESPACE)
 

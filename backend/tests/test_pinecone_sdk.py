@@ -17,6 +17,16 @@ def test_pinecone_import():
     assert callable(Pinecone)
 
 
+def test_list_response_iterates_items_with_ids():
+    from pinecone.models.vectors.responses import ListItem, ListResponse
+
+    page = ListResponse(vectors=[ListItem(id="known-1"), ListItem(id="known-2")],
+                        namespace="known_insights")
+    assert list(page) == page.vectors
+    assert all(not isinstance(item, str) for item in page)
+    assert [item.id for item in page] == ["known-1", "known-2"]
+
+
 @pytest.mark.parametrize(
     "owner, method, args, kwargs",
     [

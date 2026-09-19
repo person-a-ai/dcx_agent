@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from pinecone.models.vectors.responses import ListItem, ListResponse
 
 from app.jobs.manager import job_manager
 from app.services import embedding, pinecone_svc
@@ -32,7 +33,8 @@ class FakeIndex:
     def list(self, prefix="", namespace=""):
         ids = sorted(id for id in self.namespaces.get(namespace, {}) if id.startswith(prefix))
         for i in range(0, len(ids), 2):
-            yield ids[i:i + 2]
+            yield ListResponse(vectors=[ListItem(id=id) for id in ids[i:i + 2]],
+                               namespace=namespace)
 
     def fetch(self, ids, namespace=""):
         return {"vectors": {id: deepcopy(self.namespaces[namespace][id])
@@ -61,6 +63,7 @@ class FakeIndex:
 def env(monkeypatch):
     index = FakeIndex()
     state = SimpleNamespace(index=index, data=[], session={}, texts=[])
+    monkeypatch.setattr(pinecone_svc.time, "sleep", lambda seconds: None)
     def embed(texts):
         state.texts.extend(texts)
         return [[1.0, 0.0] for _ in texts]
@@ -252,7 +255,7 @@ def test_t4c_legacy_cleanup(env):
     assert set(env.index.namespaces[""]) == {"d_1", "doc_other", "doc_1x"}
 
 
-@pytest.mark.parametrize("left,right", [("A", "a"), ("a_b", "a-b"),
+@pytest.mark.parametrize("left,right", [("A", "a-559aead0"), ("A", "a"), ("a_b", "a-b"),
                                         ("a" * 42 + "1", "a" * 42 + "2")])
 def test_t4c_index_name_collision(left, right):
     assert pinecone_svc.index_name_for(left) != pinecone_svc.index_name_for(right)
@@ -350,3 +353,77 @@ def test_t4c_missing_patch_collects_all_ids(env):
             (id, {"band": "core"}) for id in ["missing1", "d_1", "missing2"]])
     assert "missing1" in str(exc.value) and "missing2" in str(exc.value)
     assert env.index.namespaces[""]["d_1"]["metadata"]["band"] == "core"
+
+
+@pytest.mark.parametrize("count", [0, 1])
+@pytest.mark.parametrize("converges", [True, False])
+def test_t4d_count_visibility_retry(env, monkeypatch, count, converges):
+    pinecone_svc.mark_known_baseline(env.index, "complete", count)
+    calls, waits = [], []
+
+    def delayed_list(prefix="", namespace=""):
+        assert namespace == pinecone_svc.KNOWN_NAMESPACE
+        calls.append(namespace)
+        visible_count = count if converges and len(calls) == 3 else 1 - count
+        yield ListResponse(vectors=[ListItem(id="ki")] if visible_count else [])
+
+    monkeypatch.setattr(env.index, "list", delayed_list)
+    if converges:
+        baseline = pinecone_svc.validate_known_baseline(
+            "t4", retries=2, retry_interval=.025, sleep=waits.append)
+        assert baseline.index is env.index and baseline.count == count
+    else:
+        with pytest.raises(ValueError, match="count mismatch"):
+            pinecone_svc.validate_known_baseline(
+                "t4", retries=2, retry_interval=.025, sleep=waits.append)
+    assert len(calls) == 3
+    assert waits == [.025, .025]
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_t4d_validate_once_query_many(env, monkeypatch, count):
+    from unittest.mock import Mock
+
+    if count:
+        env.index.upsert([{"id": "ki", "values": [1., 0.], "metadata": {}}],
+                         namespace=pinecone_svc.KNOWN_NAMESPACE)
+    pinecone_svc.mark_known_baseline(env.index, "complete", count)
+    client = Mock(return_value=env.index)
+    monkeypatch.setattr(pinecone_svc, "get_index", client)
+    spies = {}
+    for name in ("fetch", "list", "query"):
+        spies[name] = Mock(wraps=getattr(env.index, name))
+        monkeypatch.setattr(env.index, name, spies[name])
+    waits = []
+    baseline = pinecone_svc.validate_known_baseline("t4", sleep=waits.append)
+    assert [pinecone_svc.query_known_similarity(v, baseline)
+            for v in ([1., 0.], [0., 1.], [-1., 0.])] == [float(count), 0., 0.]
+    client.assert_called_once_with("t4")
+    assert spies["fetch"].call_count == spies["list"].call_count == 1
+    assert spies["query"].call_count == (3 if count else 0)
+    assert waits == []
+
+
+def test_t4d_retry_does_not_hide_sdk_errors(env, monkeypatch):
+    pinecone_svc.mark_known_baseline(env.index, "complete", 1)
+    waits = []
+
+    def fail(**kwargs):
+        raise RuntimeError("list unavailable")
+
+    monkeypatch.setattr(env.index, "list", fail)
+    with pytest.raises(RuntimeError, match="list unavailable"):
+        pinecone_svc.validate_known_baseline("t4", sleep=waits.append)
+    assert waits == []
+
+
+@pytest.mark.parametrize("sid", ["A", "a_b", "a" * 43, "한글", "---"])
+def test_t4d_lossy_name_format(sid):
+    import hashlib
+    import re
+
+    name = pinecone_svc.index_name_for(sid)
+    assert name.startswith(f"cxh-{hashlib.sha256(sid.encode()).hexdigest()[:8]}-")
+    assert len(name) <= 45
+    assert re.fullmatch(r"[a-z0-9][a-z0-9-]*[a-z0-9]", name)
+    assert pinecone_svc.index_name_for("a" * 42) == "cx-" + "a" * 42
