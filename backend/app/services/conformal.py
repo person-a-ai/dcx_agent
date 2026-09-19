@@ -31,10 +31,13 @@ def calibration_requirements(n: int, alpha: float = DEFAULT_ALPHA) -> dict:
     rank = int((Decimal(n + 1) * (1 - a)).to_integral_value(rounding=ROUND_CEILING))
     minimum = int((1 / a - 1).to_integral_value(rounding=ROUND_CEILING))
     sufficient = n > 0 and rank <= n
+    # A finite rank only establishes sample-size sufficiency. In particular,
+    # exchangeability is unverified; it cannot be inferred from n or alpha.
     return dict(n=n, method='split_conformal', quantile=rank / n if n else None,
                 rank=rank, minimum_n=minimum,
                 status='sufficient' if sufficient else 'insufficient',
-                guarantee_available=sufficient,
+                sample_size_sufficient=sufficient,
+                guarantee_assumptions_verified=False,
                 guarantee_scope='marginal coverage, conditional on exchangeability and held-out calibration; not conditional auto accuracy',
                 action='classify' if sufficient else 'stopped')
 

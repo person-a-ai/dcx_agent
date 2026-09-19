@@ -65,10 +65,95 @@ def test_prediction_sets_boundary_ties_and_empty():
     assert c.calibrate([.8] * 40, [1] * 40)['escalate_threshold'] == pytest.approx(.2)
 
 
+@pytest.mark.parametrize('calibration_probability', [.9, .3])
+@pytest.mark.parametrize('pending_probability', [.6, .4])
+def test_pending_records_are_only_in_review_queue(
+        store, monkeypatch, calibration_probability, pending_probability):
+    _, records = seed()
+    records[2]['doc_id'] = 'needs-review'
+    s3.save_jsonl('preprocessed/t5/data.jsonl', records)
+
+    def fit(sid, texts, labels):
+        def predict(texts):
+            return np.array([
+                .99 if t.startswith('positive') else
+                .01 if t.startswith('negative') else
+                pending_probability if t.startswith('uncertain') else
+                calibration_probability if int(t.split()[-1]) % 2 else
+                1 - calibration_probability for t in texts])
+        return predict, {}, ['stub']
+
+    monkeypatch.setattr(training, '_train_sklearn', fit)
+    monkeypatch.setattr(training, '_train_tensorflow', fit)
+    training.train_models({'sid': 't5'})
+    status = training.job_manager.get('train', 't5')
+    assert status['status'] == 'done', status
+    directory = store / 'classified/t5'
+
+    def read_output(name):
+        return [json.loads(line) for line in
+                next(directory.glob(f'{name}_*.jsonl')).read_text().splitlines()]
+
+    relevant = read_output('relevant')
+    irrelevant = read_output('irrelevant')
+    assert all(r['decision'] in ('auto', 'human') for r in relevant), relevant
+    assert all(r['decision'] in ('auto', 'human') for r in irrelevant), irrelevant
+    pending = read_output('escalated')
+    assert len(relevant) + len(irrelevant) + len(pending) == len(records)
+    assert sorted(r['doc_id'] for r in relevant + irrelevant + pending) == sorted(
+        r['doc_id'] for r in records)
+    assert len(pending) == 1
+    assert pending[0] == dict(
+        records[2], decision='escalated',
+        label='relevant' if pending_probability > .5 else 'irrelevant',
+        label_status='provisional', reviewed_by=None,
+        relevance_score=pending_probability)
+    assert all(r['label_status'] == 'confirmed' for r in relevant + irrelevant)
+    run = json.loads(next(directory.glob('run_*.json')).read_text())
+    assert run['counts'] == dict(total=4, auto=2, human=1, escalated=1,
+                                 relevant=len(relevant), irrelevant=len(irrelevant))
+    assert all(status[key] == value for key, value in run['counts'].items())
+    assert run['review_queue_key'] == status['review_queue_key']
+    assert store / status['review_queue_key'] == next(directory.glob('escalated_*.jsonl'))
+
+
 @pytest.mark.parametrize('alpha', [0, 1, -.1, float('nan'), float('inf')])
 def test_invalid_alpha(alpha):
     with pytest.raises(ValueError, match='alpha'):
         conformal().calibrate([.8], [1], alpha)
+
+
+@pytest.mark.parametrize('pending_count', [0, 2])
+def test_empty_confirmed_outputs_or_empty_queue(store, monkeypatch, pending_count):
+    seed()
+    stub_models(monkeypatch)
+    records = [dict(doc_id=f'only-{i}', body=body) for i, body in enumerate(
+        ['uncertain first document with enough text', 'uncertain second document with enough text'] if pending_count else
+        ['positive first document with enough text', 'negative second document with enough text'])]
+    s3.save_jsonl('preprocessed/t5/data.jsonl', records)
+    training.train_models({'sid': 't5'})
+    status = training.job_manager.get('train', 't5')
+    assert status['status'] == 'done', status
+    directory = store / 'classified/t5'
+    run = json.loads(next(directory.glob('run_*.json')).read_text())
+    outputs = {name: [json.loads(line) for line in
+                     next(directory.glob(f'{name}_*.jsonl')).read_text().splitlines()]
+               for name in ('relevant', 'irrelevant', 'escalated')}
+    assert sum(map(len, outputs.values())) == len(records)
+    for name, rows in outputs.items():
+        assert run['counts'][name] == status[name] == len(rows)
+        assert all(r['decision'] == 'escalated' if name == 'escalated' else
+                   r['decision'] in ('auto', 'human') for r in rows)
+    assert status['escalated'] == pending_count
+    assert (store / status['review_queue_key']).exists()
+
+
+@pytest.mark.parametrize('n, sufficient', [(0, False), (32, False), (33, True)])
+def test_sample_size_does_not_verify_guarantee_assumptions(n, sufficient):
+    metadata = conformal().calibration_requirements(n)
+    assert metadata['sample_size_sufficient'] is sufficient
+    assert metadata['guarantee_assumptions_verified'] is False
+    assert 'guarantee_available' not in metadata
 
 
 def test_output_contract_and_disjoint_calibration(store, monkeypatch):
@@ -100,7 +185,10 @@ def test_output_contract_and_disjoint_calibration(store, monkeypatch):
     assert by_id['d0']['reviewed_by'] == 'reviewer'
     counts = run['counts']
     assert counts['total'] == counts['auto'] + counts['escalated'] + counts['human'] == 4
-    assert counts['total'] == counts['relevant'] + counts['irrelevant']
+    assert counts['total'] == counts['relevant'] + counts['irrelevant'] + counts['escalated']
+    assert run['calibration']['sample_size_sufficient'] is True
+    assert run['calibration']['guarantee_assumptions_verified'] is False
+    assert 'guarantee_available' not in run['calibration']
     assert run['ensemble']['scores'] == status['scores']
     assert run['ensemble']['models'] == status['models']
 
@@ -112,7 +200,9 @@ def test_insufficient_calibration_stops_explicitly(store, monkeypatch):
     status = training.job_manager.get('train', 't5')
     assert status['status'] == 'error'
     assert status['calibration']['status'] == 'insufficient'
-    assert status['calibration']['guarantee_available'] is False
+    assert status['calibration']['sample_size_sufficient'] is False
+    assert status['calibration']['guarantee_assumptions_verified'] is False
+    assert 'guarantee_available' not in status['calibration']
     run = json.loads(next((store / 'classified/t5').glob('run_*.json')).read_text())
     assert run['escalate_threshold'] is None
     assert run['calibration']['action'] == 'stopped'

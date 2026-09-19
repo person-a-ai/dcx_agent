@@ -72,6 +72,8 @@ def train_models(config: dict) -> None:
             sampling_policy="unresolved; exchangeability is not verified",
             alpha_basis="provisional v1 review ratio; not empirically justified",
         )
+        # relevant/irrelevant count confirmed output rows, excluding provisional
+        # labels. escalated counts the separate review queue; all three sum to total.
         run = dict(alpha=alpha, escalate_threshold=None, calibration=metadata,
                    ensemble={"models": [], "scores": {}, "score_method": "training_accuracy"},
                    counts=dict(total=0, auto=0, escalated=0, human=0, relevant=0, irrelevant=0),
@@ -109,7 +111,7 @@ def train_models(config: dict) -> None:
         if len(probabilities) != len(all_data):
             raise ValueError("Prediction count does not match records")
         humans = {r["doc_id"]: r for r in labeled}
-        relevant, irrelevant = [], []
+        relevant, irrelevant, escalated = [], [], []
         missing_reviewers = 0
         for item, probability in zip(all_data, probabilities):
             # Argmax chooses a class; only conformal set cardinality accepts it.
@@ -124,13 +126,19 @@ def train_models(config: dict) -> None:
                 missing_reviewers += 1
             record = dict(item, decision=decision,
                           label="relevant" if label else "irrelevant",
+                          label_status="provisional" if decision == "escalated" else "confirmed",
                           reviewed_by=reviewer, relevance_score=probability)
-            (relevant if label else irrelevant).append(record)
+            if decision == "escalated":
+                escalated.append(record)
+            else:  # Only auto/human decisions enter downstream classified inputs.
+                (relevant if label else irrelevant).append(record)
             run["counts"][decision] += 1
         run["counts"].update(total=len(all_data), relevant=len(relevant), irrelevant=len(irrelevant))
         run["calibration"]["missing_reviewer_ids"] = missing_reviewers
         save_jsonl(f"classified/{sid}/relevant_{ts}.jsonl", relevant)
         save_jsonl(f"classified/{sid}/irrelevant_{ts}.jsonl", irrelevant)
+        run["review_queue_key"] = f"classified/{sid}/escalated_{ts}.jsonl"
+        save_jsonl(run["review_queue_key"], escalated)
         save_json(run_key, run)
         job_manager.set("train", sid, {
             "status": "done", "progress": 100,
@@ -138,6 +146,7 @@ def train_models(config: dict) -> None:
             **run["counts"], "scores": scores, "models": models,
             "alpha": alpha, "escalate_threshold": run["escalate_threshold"],
             "calibration": run["calibration"], "run_key": run_key,
+            "review_queue_key": run["review_queue_key"],
         })
     except Exception as e:
         job_manager.update("train", sid, status="error", phase="error", error=str(e))
