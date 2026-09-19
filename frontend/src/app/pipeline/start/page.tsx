@@ -10,18 +10,23 @@ const AGES = ["주부", "직장인", "1인가구", "신혼부부", "육아맘", 
 const RANGES = ["20대", "30대", "40대", "50대+"];
 const GENDERS = ["남성", "여성"];
 
-function restoreInsights(value: unknown, sequence: unknown) {
+function createInsightId(existingIds: Set<string>) {
+  let id: string;
+  do {
+    const bytes = crypto.getRandomValues(new Uint8Array(4));
+    id = `ki_${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+  } while (existingIds.has(id));
+  return id;
+}
+
+function restoreInsights(value: unknown) {
   const rows = Array.isArray(value) ? value.filter(
     (item): item is { id: string; text: string } =>
       item !== null && typeof item === "object" &&
       typeof item.id === "string" && typeof item.text === "string",
   ).map((item) => ({ ...item })) : [];
-  let maximum = typeof sequence === "number" && Number.isInteger(sequence) ? Math.max(0, sequence) : 0;
-  for (const row of rows) {
-    if (/^ki_[0-9]+$/.test(row.id)) maximum = Math.max(maximum, Number(row.id.slice(3)));
-  }
-  if (!rows.length) rows.push({ id: `ki_${String(++maximum).padStart(2, "0")}`, text: "" });
-  return { rows, next: maximum + 1 };
+  if (!rows.length) rows.push({ id: createInsightId(new Set()), text: "" });
+  return rows;
 }
 
 export default function StartPage() {
@@ -33,24 +38,21 @@ export default function StartPage() {
   const [ar, setAr] = useState<string[]>([]);
   const [gens, setGens] = useState<string[]>([]);
   const sourceInsights = store.sd?.known_insights;
-  const sourceSequence = store.sd?.known_insights_seq;
-  const [insightSource, setInsightSource] = useState({ sid: store.sid, rows: sourceInsights, seq: sourceSequence });
-  const [knownInsights, setKnownInsights] = useState(() => restoreInsights(sourceInsights, sourceSequence).rows);
-  const [nextInsightNumber, setNextInsightNumber] = useState(() => restoreInsights(sourceInsights, sourceSequence).next);
+  const [insightSource, setInsightSource] = useState({ sid: store.sid, rows: sourceInsights });
+  const [knownInsights, setKnownInsights] = useState(() => restoreInsights(sourceInsights));
   // Restore on session load as well as mount; unrelated store updates keep edits.
-  if (insightSource.sid !== store.sid || insightSource.rows !== sourceInsights || insightSource.seq !== sourceSequence) {
-    const restored = restoreInsights(sourceInsights, sourceSequence);
-    setInsightSource({ sid: store.sid, rows: sourceInsights, seq: sourceSequence });
-    setKnownInsights(restored.rows);
-    setNextInsightNumber(restored.next);
+  if (insightSource.sid !== store.sid || insightSource.rows !== sourceInsights) {
+    setInsightSource({ sid: store.sid, rows: sourceInsights });
+    setKnownInsights(restoreInsights(sourceInsights));
   }
   const insightCount = knownInsights.filter((item) => item.text.trim()).length;
 
   const addInsight = () => {
     // Client IDs are hints; the server is authoritative and normalizes on save.
-    const id = `ki_${String(nextInsightNumber).padStart(2, "0")}`;
-    setNextInsightNumber((number) => number + 1);
-    setKnownInsights((items) => [...items, { id, text: "" }]);
+    setKnownInsights((items) => [
+      ...items,
+      { id: createInsightId(new Set(items.map((item) => item.id))), text: "" },
+    ]);
   };
 
   const toggle = (arr: string[], val: string, setter: (v: string[]) => void) => {
