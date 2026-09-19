@@ -37,6 +37,13 @@ def _key(sid: str) -> str:
     return f'sessions/{sid}/known_baseline.json'
 
 
+def _payload_integrity(insights: list[dict], dtype: str, shape: list[int], raw: bytes) -> str:
+    """Bind ordered id/text rows and array format to the exact C-order bytes."""
+    header = json.dumps({'insights': _declaration(insights), 'dtype': dtype, 'shape': shape},
+                        ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(len(header).to_bytes(8, 'big') + header + raw).hexdigest()
+
+
 def _matrix(vectors, count: int) -> np.ndarray:
     matrix = np.asarray(vectors, dtype='<f4')
     if count == 0 and matrix.size == 0:
@@ -51,10 +58,13 @@ def _matrix(vectors, count: int) -> np.ndarray:
 def save_known_baseline(sid: str, insights: list[dict], vectors) -> None:
     declaration = _declaration(insights)
     matrix = _matrix(vectors, len(declaration))
+    shape = list(matrix.shape)
+    raw = matrix.tobytes(order='C')
     s3.save_json(_key(sid), {
-        'version': 1, 'dtype': '<f4', 'shape': list(matrix.shape),
+        'version': 1, 'dtype': '<f4', 'shape': shape,
         'insights': declaration, 'fingerprint': declaration_fingerprint(declaration),
-        'vectors': base64.b64encode(matrix.tobytes(order='C')).decode('ascii'),
+        'integrity': _payload_integrity(declaration, '<f4', shape, raw),
+        'vectors': base64.b64encode(raw).decode('ascii'),
     })
 
 
@@ -73,9 +83,15 @@ def load_known_baseline(sid: str) -> KnownBaseline:
     artifact = s3.load_json(_key(sid))
     if artifact is None:
         raise ValueError('Known baseline artifact missing or unreadable')
+    if 'integrity' not in artifact:
+        raise ValueError('Known baseline integrity missing; rerun STEP 05')
     if (artifact.get('fingerprint') != declaration_fingerprint(session['known_insights'])
             or artifact.get('fingerprint') != declaration_fingerprint(artifact['insights'])):
         raise ValueError('Known baseline fingerprint mismatch; rerun STEP 05')
+    raw = base64.b64decode(artifact['vectors'], validate=True)
+    if artifact['integrity'] != _payload_integrity(
+            artifact['insights'], artifact['dtype'], artifact['shape'], raw):
+        raise ValueError('Known baseline integrity mismatch; rerun STEP 05')
     if artifact.get('version') != 1 or artifact.get('dtype') != '<f4':
         raise ValueError('Unsupported known baseline artifact format')
     shape = artifact['shape']
@@ -84,7 +100,6 @@ def load_known_baseline(sid: str) -> KnownBaseline:
             or shape[0] != len(artifact['insights'])
             or (shape[0] == 0 and shape != [0, 0])):
         raise ValueError('Invalid known baseline artifact shape')
-    raw = base64.b64decode(artifact['vectors'], validate=True)
     vectors = _matrix(np.frombuffer(raw, dtype='<f4').reshape(shape), shape[0])
     units = vectors.astype(np.float64)
     if len(units):
@@ -96,10 +111,12 @@ def load_known_baseline(sid: str) -> KnownBaseline:
 
 def similarity_to_known(doc_vector: list[float], baseline: KnownBaseline) -> float:
     """Pure in-process cosine calculation against a previously loaded snapshot."""
+    vector = np.asarray(doc_vector, dtype=np.float64)
+    if vector.ndim != 1 or vector.size == 0 or not np.isfinite(vector).all():
+        raise ValueError('Invalid document vector')
     if not len(baseline.vectors):
         return 0.0
-    vector = np.asarray(doc_vector, dtype=np.float64)
-    if vector.shape != (baseline.vectors.shape[1],) or not np.isfinite(vector).all():
+    if vector.shape != (baseline.vectors.shape[1],):
         raise ValueError('Invalid document vector')
     # Scale first to avoid overflow for large, finite input coordinates.
     scale = np.max(np.abs(vector))

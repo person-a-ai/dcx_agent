@@ -163,3 +163,85 @@ def test_session_read_exception_preserves_artifact(store, monkeypatch):
     monkeypatch.setattr(embedding, 'load_json', fail)
     embedding.run_embedding({'sid': 't4'})
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize('field,value', [
+    ('vectors', base64.b64encode(np.asarray([[0., 1.]], dtype='<f4').tobytes()).decode('ascii')),
+    ('dtype', '>f4'),
+    ('shape', [2, 1]),
+])
+def test_t4g_payload_tampering_raises(store, field, value):
+    kb = api()
+    insights = [{'id': 'a', 'text': 'a'}]
+    declare(insights)
+    kb.save_known_baseline('t4', insights, [[1., 0.]])
+    assert kb.max_sim_to_known([1., 0.], 't4') == 1.
+    artifact = s3.load_json('sessions/t4/known_baseline.json')
+    artifact[field] = value
+    s3.save_json('sessions/t4/known_baseline.json', artifact)
+    with pytest.raises(ValueError, match='integrity'):
+        kb.max_sim_to_known([1., 0.], 't4')
+
+
+def test_t4g_legacy_artifact_without_integrity_raises(store):
+    kb = api()
+    declare([])
+    kb.save_known_baseline('t4', [], [])
+    artifact = s3.load_json('sessions/t4/known_baseline.json')
+    artifact.pop('integrity', None)
+    s3.save_json('sessions/t4/known_baseline.json', artifact)
+    with pytest.raises(ValueError, match='integrity.*STEP 05'):
+        kb.max_sim_to_known([1., 0.], 't4')
+
+
+@pytest.mark.parametrize('vector', [[float('nan')], [float('inf')], [-float('inf')],
+                                    1., [[1., 0.]], [], None, 'invalid'])
+def test_t4g_empty_baseline_rejects_invalid_document(store, vector):
+    kb = api()
+    declare([])
+    kb.save_known_baseline('t4', [], [])
+    with pytest.raises(ValueError):
+        kb.max_sim_to_known(vector, 't4')
+
+
+def test_t4g_mixed_artifacts_rejected(store):
+    kb = api()
+    old = [{'id': 'a', 'text': 'old'}]
+    new = [{'id': 'a', 'text': 'new'}]
+    kb.save_known_baseline('t4', old, [[0., 1.]])
+    old_artifact = s3.load_json('sessions/t4/known_baseline.json')
+    declare(new)
+    kb.save_known_baseline('t4', new, [[1., 0.]])
+    new_artifact = s3.load_json('sessions/t4/known_baseline.json')
+    # A partial overwrite leaves the new header with the old vector tail.
+    new_artifact['vectors'] = old_artifact['vectors']
+    s3.save_json('sessions/t4/known_baseline.json', new_artifact)
+    with pytest.raises(ValueError, match='integrity'):
+        kb.max_sim_to_known([1., 0.], 't4')
+
+
+@pytest.mark.parametrize('change', ['id', 'text', 'order'])
+def test_t4g_integrity_binds_declaration_even_with_matching_fingerprint(store, change):
+    kb = api()
+    insights = [{'id': 'a', 'text': 'first'}, {'id': 'b', 'text': 'second'}]
+    declare(insights)
+    kb.save_known_baseline('t4', insights, [[1., 0.], [0., 1.]])
+    artifact = s3.load_json('sessions/t4/known_baseline.json')
+    if change == 'order':
+        artifact['insights'].reverse()
+    else:
+        artifact['insights'][0][change] = 'changed'
+    artifact['fingerprint'] = kb.declaration_fingerprint(artifact['insights'])
+    declare(artifact['insights'])
+    s3.save_json('sessions/t4/known_baseline.json', artifact)
+    with pytest.raises(ValueError, match='integrity'):
+        kb.max_sim_to_known([1., 0.], 't4')
+
+
+def test_t4g_session_order_change_preserves_freshness(store):
+    kb = api()
+    insights = [{'id': 'a', 'text': 'first'}, {'id': 'b', 'text': 'second'}]
+    declare(insights)
+    kb.save_known_baseline('t4', insights, [[1., 0.], [0., 1.]])
+    declare(list(reversed(insights)))
+    assert kb.max_sim_to_known([1., 0.], 't4') == 1.

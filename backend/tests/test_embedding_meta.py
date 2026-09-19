@@ -45,13 +45,15 @@ class FakeIndex:
             raise ValueError("Vector ID length must be 1–512")
         if id in self.namespaces.get(namespace, {}):
             self.namespaces[namespace][id]["metadata"].update(
-                {k: v for k, v in set_metadata.items() if v is not None})
+                deepcopy({k: v for k, v in set_metadata.items() if v is not None}))
 
     def describe_index_stats(self):
         return {"namespaces": {key: {"vector_count": len(self.namespaces.get(key, {}))}
                                for key in self.namespaces}}
 
     def list(self, prefix="", namespace=""):
+        from pinecone._internal.validation import require_valid_id_prefix
+        require_valid_id_prefix("prefix", prefix)
         ids = sorted(id for id in self.namespaces.get(namespace, {}) if id.startswith(prefix))
         for i in range(0, len(ids), 2):
             yield ListResponse(vectors=[ListItem(id=id) for id in ids[i:i + 2]],
@@ -83,6 +85,8 @@ class FakeIndex:
             self.namespaces.get(namespace, {}).pop(id, None)
 
     def query(self, vector, top_k, include_metadata=False, namespace="", filter=None):
+        from pinecone._internal.validation import QUERY_TOP_K_MAX, require_in_range
+        require_in_range("top_k", top_k, 1, QUERY_TOP_K_MAX)
         matches = []
         for row in self.namespaces.get(namespace, {}).values():
             if filter and not all(row["metadata"].get(k) == value["$eq"]
@@ -369,3 +373,40 @@ def test_t4e_invalid_ids_do_not_reserve_allocated_ids(monkeypatch):
     result, _ = sessions._normalize_known_insights({"known_insights": [
         {"id": "ki_" + "a" * 16 + "\x00", "text": "fact"}]})
     assert result["known_insights"][0]["id"] == "ki_" + "a" * 16
+
+
+@pytest.mark.parametrize('top_k', [-1, 0, 10001])
+def test_t4g_fake_query_rejects_invalid_top_k(top_k):
+    from pinecone.errors.exceptions import PineconeValueError
+    with pytest.raises(PineconeValueError, match='top_k'):
+        FakeIndex().query(vector=[1.], top_k=top_k)
+
+
+@pytest.mark.parametrize('top_k', [1, 10000])
+def test_t4g_fake_query_accepts_top_k_boundaries(top_k):
+    assert FakeIndex().query(vector=[1.], top_k=top_k).matches == []
+
+
+@pytest.mark.parametrize('prefix', ['한글', 'bad\x00prefix', 'x' * 513])
+def test_t4g_fake_list_rejects_invalid_prefix(prefix):
+    from pinecone.errors.exceptions import PineconeValueError
+    with pytest.raises(PineconeValueError, match='prefix'):
+        list(FakeIndex().list(prefix=prefix))
+
+
+@pytest.mark.parametrize('prefix', ['', 'x' * 512])
+def test_t4g_fake_list_accepts_prefix_boundaries(prefix):
+    index = FakeIndex()
+    identifier = 'x' * 512
+    index.upsert([{'id': identifier, 'values': [1.]}])
+    assert [v.id for page in index.list(prefix=prefix) for v in page.vectors] == [identifier]
+
+
+def test_t4g_fake_update_copies_metadata_input():
+    index = FakeIndex()
+    index.upsert([{'id': 'a', 'values': [1.], 'metadata': {'keep': 'value'}}])
+    patch = {'tags': ['original'], 'omitted': None}
+    index.update('a', patch)
+    patch['tags'].append('mutated')
+    assert index.fetch(['a'])['vectors']['a']['metadata'] == {
+        'keep': 'value', 'tags': ['original']}
