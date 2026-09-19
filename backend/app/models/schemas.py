@@ -1,4 +1,6 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.services.conformal import DEFAULT_ALPHA, validate_alpha
 
 
 class CrawlRequest(BaseModel):
@@ -25,6 +27,13 @@ class TrainRequest(BaseModel):
     sid: str = "s_unknown"
     bk: str = ""
     problemDef: str = ""
+    alpha: float = Field(default=DEFAULT_ALPHA, strict=True)
+
+    @field_validator("alpha")
+    @classmethod
+    def check_alpha(cls, value: float) -> float:
+        validate_alpha(value)
+        return value
 
 
 class ClusterRequest(BaseModel):
