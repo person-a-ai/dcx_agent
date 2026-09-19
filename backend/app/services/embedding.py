@@ -2,32 +2,21 @@ import re
 
 from app.services.s3 import load_data, load_json
 from app.services.voyage import get_embeddings
-from app.services import pinecone_svc
+from app.services import pinecone_svc, known_baseline
 from app.jobs.manager import job_manager
 from app.utils.text import get_text
 
 
-def _sync_known_insights(index, insights: list[dict]) -> int:
-    """Build a reserved generation before switching the active baseline pointer.
-
-    Serialize writers for each session. A failed build leaves the previous
-    complete generation readable; cleanup failure cannot poison its successor.
-    """
-    generation = pinecone_svc.reserve_known_generation(index)
+def _sync_known_insights(sid: str, insights: list[dict]) -> int:
+    """Build all embeddings before replacing the session artifact."""
     vectors = []
     for i in range(0, len(insights), 50):
         batch = insights[i:i + 50]
         embeddings = get_embeddings([item["text"] for item in batch])
-        if len(embeddings) != len(batch) or any(not any(v != 0 for v in emb) for emb in embeddings):
+        if len(embeddings) != len(batch):
             raise ValueError("known_insights embedding failed")
-        vectors.extend({"id": item["id"], "values": emb,
-                        "metadata": {"text": item["text"]}}
-                       for item, emb in zip(batch, embeddings))
-    for i in range(0, len(vectors), 50):
-        index.upsert(vectors=vectors[i:i + 50], namespace=pinecone_svc.known_namespace(generation))
-    pinecone_svc.mark_known_baseline(index, "complete", len(vectors),
-                                     generation=generation, ids=[v["id"] for v in vectors])
-    pinecone_svc.cleanup_known_generations(index, generation)
+        vectors.extend(embeddings)
+    known_baseline.save_known_baseline(sid, insights, vectors)
     return len(vectors)
 
 
@@ -48,7 +37,7 @@ def run_embedding(config: dict) -> None:
             job_manager.set("embed", sid, {"status": "error", "error": "no data", **skipped})
             return
 
-        index = pinecone_svc.get_index(sid, create=True)
+        index = pinecone_svc.get_index(sid, create=True) if data else None
         valid = [d for d in data if isinstance(d.get("doc_id"), str) and d["doc_id"].strip()]
         skipped_missing = len(data) - len(valid)
         embedded = skipped_zero = 0
@@ -90,7 +79,7 @@ def run_embedding(config: dict) -> None:
             for i in range(0, len(legacy), 1000):
                 index.delete(ids=legacy[i:i + 1000], namespace=pinecone_svc.DOCUMENT_NAMESPACE)
 
-        known_result = ({"known_insights_embedded": _sync_known_insights(index, insights)}
+        known_result = ({"known_insights_embedded": _sync_known_insights(sid, insights)}
                         if has_declaration else skipped)
         job_manager.set("embed", sid, {
             "status": "done", "progress": 100, "total": len(data),

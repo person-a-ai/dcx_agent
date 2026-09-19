@@ -140,3 +140,20 @@ def test_sdk_id_length_requires_additional_server_contract_check():
         assert VectorFactory.build(vector).id == identifier
         with pytest.raises(ValueError, match="1–512"):
             FakeIndex().upsert([vector])
+
+
+@pytest.mark.parametrize('method', ['fetch', 'delete'])
+@pytest.mark.parametrize('ids', [[], [''], ['한글'], ['bad\x00id'], ['a' * 513], [None]])
+def test_fake_rejects_invalid_fetch_delete_ids(method, ids):
+    from test_embedding_meta import FakeIndex
+    with pytest.raises((ValueError, TypeError)):
+        getattr(FakeIndex(), method)(ids=ids)
+
+
+def test_fake_explicitly_rejects_sparse_input():
+    from test_embedding_meta import FakeIndex
+    index = FakeIndex()
+    with pytest.raises(ValueError, match='sparse'):
+        index.upsert([{'id': 'a', 'values': [1.],
+                       'sparse_values': {'indices': [0], 'values': [1.]}}])
+    assert index.namespaces == {}
