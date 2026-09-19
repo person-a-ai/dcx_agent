@@ -10,6 +10,20 @@ const AGES = ["주부", "직장인", "1인가구", "신혼부부", "육아맘", 
 const RANGES = ["20대", "30대", "40대", "50대+"];
 const GENDERS = ["남성", "여성"];
 
+function restoreInsights(value: unknown, sequence: unknown) {
+  const rows = Array.isArray(value) ? value.filter(
+    (item): item is { id: string; text: string } =>
+      item !== null && typeof item === "object" &&
+      typeof item.id === "string" && typeof item.text === "string",
+  ).map((item) => ({ ...item })) : [];
+  let maximum = typeof sequence === "number" && Number.isInteger(sequence) ? Math.max(0, sequence) : 0;
+  for (const row of rows) {
+    if (/^ki_[0-9]+$/.test(row.id)) maximum = Math.max(maximum, Number(row.id.slice(3)));
+  }
+  if (!rows.length) rows.push({ id: `ki_${String(++maximum).padStart(2, "0")}`, text: "" });
+  return { rows, next: maximum + 1 };
+}
+
 export default function StartPage() {
   const router = useRouter();
   const store = useSessionStore();
@@ -18,6 +32,26 @@ export default function StartPage() {
   const [ages, setAges] = useState<string[]>([]);
   const [ar, setAr] = useState<string[]>([]);
   const [gens, setGens] = useState<string[]>([]);
+  const sourceInsights = store.sd?.known_insights;
+  const sourceSequence = store.sd?.known_insights_seq;
+  const [insightSource, setInsightSource] = useState({ sid: store.sid, rows: sourceInsights, seq: sourceSequence });
+  const [knownInsights, setKnownInsights] = useState(() => restoreInsights(sourceInsights, sourceSequence).rows);
+  const [nextInsightNumber, setNextInsightNumber] = useState(() => restoreInsights(sourceInsights, sourceSequence).next);
+  // Restore on session load as well as mount; unrelated store updates keep edits.
+  if (insightSource.sid !== store.sid || insightSource.rows !== sourceInsights || insightSource.seq !== sourceSequence) {
+    const restored = restoreInsights(sourceInsights, sourceSequence);
+    setInsightSource({ sid: store.sid, rows: sourceInsights, seq: sourceSequence });
+    setKnownInsights(restored.rows);
+    setNextInsightNumber(restored.next);
+  }
+  const insightCount = knownInsights.filter((item) => item.text.trim()).length;
+
+  const addInsight = () => {
+    // Client IDs are hints; the server is authoritative and normalizes on save.
+    const id = `ki_${String(nextInsightNumber).padStart(2, "0")}`;
+    setNextInsightNumber((number) => number + 1);
+    setKnownInsights((items) => [...items, { id, text: "" }]);
+  };
 
   const toggle = (arr: string[], val: string, setter: (v: string[]) => void) => {
     setter(arr.includes(val) ? arr.filter((x) => x !== val) : [...arr, val]);
@@ -27,7 +61,10 @@ export default function StartPage() {
     if (!bk.trim()) return alert("키워드 입력");
     if (!pd.trim()) return alert("문제정의 입력");
     const sid = "s" + Date.now();
-    const sd = { bk, problemDef: pd, ages, ageRange: ar, gens, allKw: [], sid, step: "r1" };
+    const known_insights = knownInsights
+      .map((item) => ({ ...item, text: item.text.trim() }))
+      .filter((item) => item.text);
+    const sd = { bk, problemDef: pd, ages, ageRange: ar, gens, allKw: [], sid, step: "r1", known_insights };
     store.setSession({ sid, bk, pd, ages, ar, gens, kw: [], step: "r1", sd });
     await saveSession(sid, sd);
     router.push("/pipeline/keywords");
@@ -93,9 +130,78 @@ export default function StartPage() {
               ))}
             </div>
           </div>
+          <section className="known-insights" aria-labelledby="known-insights-heading">
+            <h4 id="known-insights-heading" className="font-semibold">이미 알고 있는 사실</h4>
+            <p id="known-insights-hint">5~10문장을 권장합니다. 이미 알고 있는 사실을 한 줄에 한 문장씩 적어 주세요.</p>
+            <div className="grid gap-4 lg:grid-cols-2">
+              <div className="space-y-2 min-w-0">
+                {knownInsights.map((item, index) => (
+                  <div key={item.id} className="flex gap-2">
+                    <input
+                      className="min-w-0 flex-1"
+                      aria-label={`이미 알고 있는 사실 ${index + 1}`}
+                      aria-describedby="known-insights-hint"
+                      placeholder="예: 러너는 심박을 보려고 워치를 추가로 착용한다"
+                      value={item.text}
+                      onChange={(e) => setKnownInsights((items) => items.map((row) => row.id === item.id ? { ...row, text: e.target.value } : row))}
+                    />
+                    <button type="button" aria-label={`이미 알고 있는 사실 ${index + 1} 삭제`} onClick={() => setKnownInsights((items) => items.filter((row) => row.id !== item.id))}>삭제</button>
+                  </div>
+                ))}
+                <button type="button" onClick={addInsight}>문장 추가</button>
+                <p role="status" className="tabular-nums">
+                  {insightCount}문장 입력됨{insightCount < 5 || insightCount > 10 ? " · 권장 범위 밖이어도 저장할 수 있습니다." : ""}
+                </p>
+              </div>
+              <div className="space-y-2 min-w-0">
+                <p>여기 적힌 사실과 겹치는 문서는 STEP 09 리랭킹에서 감점됩니다.</p>
+                <p>감점 항: 1 − α × max_sim_to_known</p>
+                <p>입력하지 않으면 감점 항이 비활성화되어, 이미 아는 이야기가 근거로 다시 제시될 수 있습니다.</p>
+              </div>
+            </div>
+          </section>
           <button onClick={handleNew} className="w-full bg-indigo-500 text-white py-3 rounded-xl text-sm font-semibold hover:bg-indigo-600 active:scale-[0.99] shadow-sm transition-all mt-2">시작</button>
         </div>
       </div>
+      <style jsx>{`
+        /* Local Person A tokens; shared stylesheet migration belongs to T13. */
+        .known-insights {
+          --ink: #1c1e22;
+          --ink-secondary: #55585f;
+          --ink-subtle: #6a6e76;
+          --surface-raised: #ffffff;
+          --line: #e1e4e8;
+          --line-strong: #7f838b;
+          --action: #0a73b5;
+          --action-soft: #e8f4fc;
+          --space-2: 0.5rem;
+          --space-3: 0.75rem;
+          --space-4: 1rem;
+          --radius-sm: 0.375rem;
+          color: var(--ink);
+          background: var(--surface-raised);
+          border-top: 1px solid var(--line);
+          padding-top: var(--space-4);
+          font-size: 0.875rem;
+          line-height: 1.25rem;
+        }
+        .known-insights p { color: var(--ink-secondary); margin-block: var(--space-2); }
+        .known-insights input, .known-insights button {
+          color: var(--ink);
+          background: var(--surface-raised);
+          border: 1px solid var(--line-strong);
+          border-radius: var(--radius-sm);
+          padding: var(--space-2) var(--space-3);
+        }
+        .known-insights input::placeholder { color: var(--ink-subtle); }
+        .known-insights button:hover { background: var(--action-soft); }
+        .known-insights input:focus, .known-insights button:focus-visible {
+          outline: 2px solid var(--action);
+          outline-offset: 2px;
+          border-color: var(--action);
+          box-shadow: none;
+        }
+      `}</style>
     </div>
   );
 }

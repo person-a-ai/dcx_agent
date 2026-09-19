@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class CrawlRequest(BaseModel):
@@ -51,7 +51,9 @@ class PersonaRequest(BaseModel):
 
 class SessionSaveRequest(BaseModel):
     sid: str = "s_unknown"
-    data: dict = {}
+    # Keep declaration fields open-ended; known_insights is normalized on save
+    # so malformed optional input never rejects the entire session request.
+    data: dict = Field(default_factory=dict)
 
 
 class SearchRequest(BaseModel):
