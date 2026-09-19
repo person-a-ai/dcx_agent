@@ -10,9 +10,12 @@ is written; earlier successfully written files can safely be rerun.
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import sys
+import tempfile
 
 BACKEND = Path(__file__).resolve().parents[1] / "backend"
 sys.path.insert(0, str(BACKEND))
@@ -70,7 +73,7 @@ def read_records(key: str) -> list[dict]:
         finally:
             stream.close()
     records = []
-    for number, line in enumerate(body.splitlines(), 1):
+    for number, line in enumerate(body.split("\n"), 1):
         if not line.strip():
             continue
         try:
@@ -81,6 +84,31 @@ def read_records(key: str) -> list[dict]:
             raise ValueError(f"{key}:{number}: expected an object; artifact not written")
         records.append(record)
     return records
+
+
+def save_records(key: str, records: list[dict]) -> None:
+    if not storage._USE_LOCAL:
+        storage.save_jsonl(key, records)
+        return
+
+    path = storage._DATA_DIR / key
+    body = "\n".join(json.dumps(record, ensure_ascii=False) for record in records)
+    mode = stat.S_IMODE(path.stat().st_mode)
+    temporary = None
+    try:
+        # Same directory guarantees replacement stays on the same filesystem.
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                         dir=path.parent, prefix=f".{path.name}.",
+                                         suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(body)
+            stream.flush()
+            os.fchmod(stream.fileno(), mode)
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def main(argv=None) -> int:
@@ -110,7 +138,7 @@ def main(argv=None) -> int:
                 counts[status] += 1
                 counts["changed"] += result != record
             if args.apply and counts["changed"]:
-                storage.save_jsonl(key, migrated)
+                save_records(key, migrated)
             artifacts.append({"key": key, **counts})
             summary["artifacts"] += 1
             for name, value in counts.items():
