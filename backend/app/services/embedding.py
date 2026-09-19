@@ -8,16 +8,12 @@ from app.utils.text import get_text
 
 
 def _sync_known_insights(index, insights: list[dict]) -> int:
-    """Upsert before removing stale IDs; failures leave an incomplete marker.
+    """Build a reserved generation before switching the active baseline pointer.
 
-    This is not an atomic replacement. Serialize writers for each session and
-    only rank after completion; Pinecone visibility can lag acknowledged writes.
-    Even after marker/count agree, edits under the same IDs may still score
-    against old text/vectors. CHANGE-005 accepts this delay; do not add per-query
-    vector reads to prove freshness because of their round-trip cost.
+    Serialize writers for each session. A failed build leaves the previous
+    complete generation readable; cleanup failure cannot poison its successor.
     """
-    pinecone_svc.mark_known_baseline(index, "incomplete")
-    old_ids = pinecone_svc.known_ids(index)
+    generation = pinecone_svc.reserve_known_generation(index)
     vectors = []
     for i in range(0, len(insights), 50):
         batch = insights[i:i + 50]
@@ -28,11 +24,10 @@ def _sync_known_insights(index, insights: list[dict]) -> int:
                         "metadata": {"text": item["text"]}}
                        for item, emb in zip(batch, embeddings))
     for i in range(0, len(vectors), 50):
-        index.upsert(vectors=vectors[i:i + 50], namespace=pinecone_svc.KNOWN_NAMESPACE)
-    stale = sorted(old_ids - {v["id"] for v in vectors})
-    for i in range(0, len(stale), 1000):
-        index.delete(ids=stale[i:i + 1000], namespace=pinecone_svc.KNOWN_NAMESPACE)
-    pinecone_svc.mark_known_baseline(index, "complete", len(vectors))
+        index.upsert(vectors=vectors[i:i + 50], namespace=pinecone_svc.known_namespace(generation))
+    pinecone_svc.mark_known_baseline(index, "complete", len(vectors),
+                                     generation=generation, ids=[v["id"] for v in vectors])
+    pinecone_svc.cleanup_known_generations(index, generation)
     return len(vectors)
 
 

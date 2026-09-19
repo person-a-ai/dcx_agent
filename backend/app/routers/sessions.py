@@ -25,10 +25,13 @@ def _normalize_known_insights(data: dict) -> tuple[dict, list[dict]]:
     # with 64-bit random IDs.
     # Reserve all nonblank client IDs up front, including those appearing after a row
     # that needs an ID, so the first supplied occurrence is always preserved.
+    def valid_id(identifier):
+        return (isinstance(identifier, str) and 1 <= len(identifier) <= 512
+                and bool(identifier.strip()) and identifier.isascii() and "\x00" not in identifier)
+
     reserved_ids = {
         item["id"] for item in incoming
-        if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
-        and item["id"].isascii()
+        if isinstance(item, dict) and valid_id(item.get("id"))
     }
 
     def allocate_id():
@@ -52,7 +55,9 @@ def _normalize_known_insights(data: dict) -> tuple[dict, list[dict]]:
         if isinstance(row.get("id"), str) and not row["id"].isascii():
             warnings.append({"code": "known_insight_non_ascii_id", "index": index, "id": row["id"]})
             row["id"] = allocate_id()
-        elif not isinstance(row.get("id"), str) or not row["id"].strip():
+        elif not valid_id(row.get("id")):
+            if "id" in row:
+                warnings.append({"code": "known_insight_invalid_id", "index": index, "id": row["id"]})
             row["id"] = allocate_id()
         elif row["id"] in seen_ids:
             warnings.append({"code": "known_insight_duplicate_id", "index": index, "id": row["id"]})

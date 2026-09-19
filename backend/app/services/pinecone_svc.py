@@ -1,6 +1,7 @@
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import hashlib
+import logging
 import re
 import time
 from typing import Any
@@ -12,6 +13,7 @@ DOCUMENT_NAMESPACE = ""  # Preserve searches against existing document vectors.
 KNOWN_NAMESPACE = "known_insights"
 KNOWN_STATE_NAMESPACE = "known_insights_state"
 KNOWN_STATE_ID = "baseline"
+KNOWN_ALLOCATION_ID = "generation_allocator"
 
 
 def index_name_for(sid: str) -> str:
@@ -29,16 +31,68 @@ def index_name_for(sid: str) -> str:
     return name
 
 
-def known_ids(index) -> set[str]:
-    return {item.id for page in index.list(prefix="", namespace=KNOWN_NAMESPACE) for item in page}
+def known_namespace(generation: int) -> str:
+    return f"known_insights_v{generation}"
 
 
-def mark_known_baseline(index, state: str, count: int = 0) -> None:
-    # Separate namespace prevents this control vector from affecting similarities.
-    # All indexes created here use 1024 dimensions.
-    index.upsert(vectors=[{"id": KNOWN_STATE_ID, "values": [1.0] + [0.0] * 1023,
-                           "metadata": {"state": state, "count": count}}],
-                 namespace=KNOWN_STATE_NAMESPACE)
+def known_ids(index, generation: int) -> set[str]:
+    return {item.id for page in index.list(prefix="", namespace=known_namespace(generation))
+            for item in page}
+
+
+def read_known_marker(index, marker_id: str = KNOWN_STATE_ID) -> dict:
+    marker = index.fetch(ids=[marker_id], namespace=KNOWN_STATE_NAMESPACE)["vectors"].get(marker_id)
+    return dict(marker["metadata"] or {}) if marker else {}
+
+
+def _write_known_marker(index, metadata: dict, marker_id: str = KNOWN_STATE_ID) -> None:
+    index.upsert(vectors=[{"id": marker_id, "values": [1.0] + [0.0] * 1023,
+                           "metadata": metadata}], namespace=KNOWN_STATE_NAMESPACE)
+
+
+def reserve_known_generation(index) -> int:
+    """Serialize session writers. Reserve before writes, keeping the active pointer.
+
+    A separate allocator record preserves the high-water mark across failed
+    attempts without rewriting the active pointer. Stats also protect migrations with orphan generations.
+    Pinecone has no CAS: this is not a concurrent-writer lock. Writers must wait
+    for their predecessor's marker visibility before starting another attempt.
+    """
+    metadata = read_known_marker(index)
+    allocation = read_known_marker(index, KNOWN_ALLOCATION_ID)
+    generations = [int(allocation.get("allocated_generation", 0)),
+                   int(metadata.get("generation", 0))]
+    for namespace in index.describe_index_stats()["namespaces"]:
+        match = re.fullmatch(r"known_insights_v(\d+)", namespace)
+        if match:
+            generations.append(int(match[1]))
+    generation = max(generations) + 1
+    _write_known_marker(index, {"allocated_generation": generation}, KNOWN_ALLOCATION_ID)
+    return generation
+
+
+def mark_known_baseline(index, state: str, count: int = 0, *,
+                        generation: int, ids: list[str]) -> None:
+    # Control vector is isolated from similarity queries. IDs are small (5–10).
+    _write_known_marker(index, {"state": state, "count": count, "ids": ids,
+                               "generation": generation})
+
+
+def cleanup_known_generations(index, active_generation: int) -> None:
+    """Best effort after publication; retry remaining namespaces on each run."""
+    try:
+        namespaces = index.describe_index_stats()["namespaces"]
+    except Exception:
+        logging.getLogger(__name__).warning("Known baseline cleanup listing failed", exc_info=True)
+        return
+    for namespace in namespaces:
+        match = re.fullmatch(r"known_insights_v(\d+)", namespace)
+        if namespace == KNOWN_NAMESPACE or (match and int(match[1]) != active_generation):
+            try:
+                index.delete(delete_all=True, namespace=namespace)
+            except Exception:
+                logging.getLogger(__name__).warning("Known baseline cleanup failed: %s", namespace,
+                                                    exc_info=True)
 
 
 def get_index(sid: str, create: bool = False):
@@ -124,18 +178,31 @@ def search_similar(
 class ValidatedKnownBaseline:
     index: Any
     count: int
+    generation: int
+
+
+def _complete_marker(index) -> tuple[int, frozenset[str]]:
+    metadata = read_known_marker(index)
+    generation, count, ids = (metadata.get(key) for key in ("generation", "count", "ids"))
+    # Pinecone numeric metadata is returned as floats as well as ints.
+    def integer(value):
+        return (type(value) in (int, float) and value >= 0 and value == int(value))
+    if (metadata.get("state") != "complete" or not integer(generation) or generation < 1
+            or not integer(count) or not isinstance(ids, list)
+            or any(not isinstance(id, str) for id in ids)
+            or len(set(ids)) != len(ids) or len(ids) != count):
+        raise ValueError("Known insight baseline is missing or incomplete")
+    return int(generation), frozenset(ids)
 
 
 def validate_known_baseline(
     sid: str, *, retries: int = 3, retry_interval: float = 0.1,
     sleep: Callable[[float], None] | None = None,
 ) -> ValidatedKnownBaseline:
-    """Validate once before a STEP 09 query loop; reuse the returned handle.
+    """Validate exact membership, retrying only same-generation list visibility.
 
-    Retry count visibility mismatches (including declared zero) three times by
-    default. Inject sleep to avoid real waits in tests. SDK errors propagate.
-    This is not a snapshot: serialize session writers through the query loop
-    and validate again after any baseline replacement.
+    Retries are a convenience for newly written IDs, never a cleanup mechanism.
+    Legacy markers without generation/IDs require STEP 05 again.
     """
     if retries < 0 or retry_interval < 0:
         raise ValueError("retry settings must be nonnegative")
@@ -143,36 +210,39 @@ def validate_known_baseline(
     index = get_index(sid)
     if index is None:
         raise ValueError(f"Pinecone index not found for {sid}")
-    marker = index.fetch(ids=[KNOWN_STATE_ID], namespace=KNOWN_STATE_NAMESPACE)["vectors"].get(KNOWN_STATE_ID)
-    metadata = marker["metadata"] if marker else {}
-    count = metadata.get("count")
-    if metadata.get("state") != "complete" or not isinstance(count, (int, float)) or count < 0:
-        raise ValueError("Known insight baseline is missing or incomplete")
+    generation, ids = _complete_marker(index)
     for attempt in range(retries + 1):
-        if len(known_ids(index)) == count:
-            return ValidatedKnownBaseline(index=index, count=int(count))
+        if known_ids(index, generation) == ids:
+            if _complete_marker(index) != (generation, ids):
+                raise ValueError("Known insight baseline generation changed during validation")
+            return ValidatedKnownBaseline(index=index, count=len(ids), generation=generation)
         if attempt < retries:
             wait(retry_interval)
-    raise ValueError("Known insight baseline count mismatch")
+    raise ValueError("Known insight baseline ID set mismatch")
 
 
 def query_known_similarity(doc_vector: list[float], baseline: ValidatedKnownBaseline) -> float:
-    """Query a validated baseline without client creation or validation reads."""
+    """Recheck the pointer even for empty handles; never query another generation."""
+    def check_generation():
+        generation, _ = _complete_marker(baseline.index)
+        if generation != baseline.generation:
+            raise ValueError("Known insight baseline generation changed; validate again")
+    check_generation()
     if baseline.count == 0:
         return 0.0
-    results = baseline.index.query(vector=doc_vector, top_k=1, namespace=KNOWN_NAMESPACE)
+    results = baseline.index.query(vector=doc_vector, top_k=1,
+                                   namespace=known_namespace(baseline.generation))
+    check_generation()
     if not results.matches:
         raise ValueError("Known insight baseline query returned no matches")
     return max(0.0, min(1.0, float(results.matches[0].score)))
 
 
 def max_sim_to_known(doc_vector: list[float], sid: str) -> float:
-    """Validate and return maximum cosine clipped to [0, 1]; STEP 09 ranks.
+    """Return max cosine clipped to [0, 1] for the active generation only.
 
-    Only a completed empty declaration returns zero without querying. Missing
-    or incomplete state fails closed. Pinecone search visibility can lag writes:
-    changing text under the same IDs can score against the OLD baseline even
-    when marker and count agree. CHANGE-005 accepts this; per-query vector reads
-    are deliberately excluded because of their round-trip cost.
+    Same-generation query visibility can lag writes (CHANGE-005 decision 4).
+    Pointer fetches detect observed transitions; Pinecone is eventually
+    consistent, so they cannot promise immediate invalidation of a stale marker.
     """
     return query_known_similarity(doc_vector, validate_known_baseline(sid))

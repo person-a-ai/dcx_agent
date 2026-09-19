@@ -81,3 +81,62 @@ def test_real_sdk_rejects_non_ascii_vector_ids(identifier):
     with pytest.raises(PineconeValueError, match="ASCII"):
         VectorFactory.build({"id": identifier, "values": [1.0, 0.0]})
     assert VectorFactory.build({"id": "opaque/id", "values": [1.0]}).id == "opaque/id"
+
+
+@pytest.mark.parametrize("identifier", ["ki\x00bad", "한글"])
+def test_sdk_and_fake_reject_same_invalid_ids(identifier):
+    from pinecone._internal.vector_factory import VectorFactory, PineconeValueError
+    from test_embedding_meta import FakeIndex
+
+    vector = {"id": identifier, "values": [1.]}
+    for build in (VectorFactory.build, lambda v: FakeIndex().upsert([v])):
+        with pytest.raises(PineconeValueError):
+            build(vector)
+
+
+@pytest.mark.parametrize("metadata", [None, {"nullable": None}, {"tags": ["a", "b"]}])
+def test_sdk_and_fake_accept_metadata(metadata):
+    from pinecone._internal.vector_factory import VectorFactory
+    from test_embedding_meta import FakeIndex
+
+    vector = {"id": "ki", "values": [1.], "metadata": metadata}
+    VectorFactory.build(vector)
+    FakeIndex().upsert([vector])
+
+
+@pytest.mark.parametrize("vector", [
+    {"id": "ki", "values": []},
+    {"id": "ki", "values": [1.], "metadata": {"nested": {"bad": True}}},
+    {"id": "ki", "values": [1.], "metadata": {"numbers": [1, 2]}},
+])
+def test_sdk_and_fake_reject_malformed_vectors(vector):
+    from pinecone._internal.vector_factory import VectorFactory
+    from test_embedding_meta import FakeIndex
+
+    with pytest.raises((ValueError, TypeError)) as sdk:
+        VectorFactory.build(vector)
+    with pytest.raises(type(sdk.value)):
+        FakeIndex().upsert([vector])
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"ids": ["ki"], "delete_all": True}])
+def test_sdk_and_fake_delete_selector_validation(kwargs):
+    from pinecone._internal.validation import require_delete_selectors
+    from test_embedding_meta import FakeIndex
+
+    with pytest.raises(ValueError) as sdk:
+        require_delete_selectors(ids=kwargs.get("ids"), delete_all=kwargs.get("delete_all", False), filter=None)
+    with pytest.raises(type(sdk.value)):
+        FakeIndex().delete(**kwargs)
+
+
+def test_sdk_id_length_requires_additional_server_contract_check():
+    from pinecone._internal.vector_factory import VectorFactory
+    from test_embedding_meta import FakeIndex
+
+    # SDK 10.0.0 omits server length checks; do not claim SDK rejects these.
+    for identifier in ("", "a" * 513):
+        vector = {"id": identifier, "values": [1.]}
+        assert VectorFactory.build(vector).id == identifier
+        with pytest.raises(ValueError, match="1–512"):
+            FakeIndex().upsert([vector])
