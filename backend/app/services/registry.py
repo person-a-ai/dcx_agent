@@ -5,8 +5,9 @@ for_session(sid). Existing sessions cannot be silently assigned today's config.
 Snapshots are separate session sidecars so ordinary session saves cannot replace
 configuration. No snapshot update/delete operation is exposed.
 
-Writes are serialized within one process. The storage API has no conditional put
-or transaction: multi-process writers require external serialization before use.
+CAS protects edits across processes. Write-ahead audit intents are never deleted.
+State carries applied audit IDs atomically with values, including prior IDs, so an
+ambiguous write can be reconciled even after later edits. No multi-key transaction.
 """
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -116,17 +117,21 @@ def _session_key(sid):
 
 
 class Registry:
-    def _state(self):
-        state = s3.load_json(_STATE_KEY)
+    def _state_versioned(self):
+        state, version = s3.load_json_versioned(_STATE_KEY)
         if state is None:
-            # The storage layer uses None for both a missing object and read errors.
-            # A listed but unreadable object must never silently become defaults.
-            if any(obj['Key'] == _STATE_KEY for obj in s3.list_objects('admin/')):
-                raise RuntimeError('Stored registry is unreadable')
-            return _defaults()
-        if set(state) != {'constants', 'prompts'}:
+            return _defaults(), version
+        if set(state) not in ({'constants', 'prompts'}, {'constants', 'prompts', 'applied_audits'}):
             raise RuntimeError('Invalid stored registry')
-        return state
+        if 'applied_audits' in state and (
+            not isinstance(state['applied_audits'], list)
+            or not all(isinstance(key, str) for key in state['applied_audits'])
+        ):
+            raise RuntimeError('Invalid audit history')
+        return state, version
+
+    def _state(self):
+        return self._state_versioned()[0]
 
     def constants(self):
         with _LOCK:
@@ -144,7 +149,7 @@ class Registry:
         if actor is not None and (not isinstance(actor, str) or not actor.strip() or len(actor) > 200):
             raise ValueError('actor must be a nonempty identifier or null')
         with _LOCK:
-            state = self._state()
+            state, version = self._state_versioned()
             previous = deepcopy(state)
             collection = state[resource]
             field = 'value' if resource == 'constants' else 'template'
@@ -160,17 +165,16 @@ class Registry:
             collection['version'] += 1
             now = datetime.now(timezone.utc)
             audit_key = f"admin/audit/{now.strftime('%Y%m%dT%H%M%S%fZ')}_{uuid4().hex}.jsonl"
-            event = dict(actor=actor, timestamp=now.isoformat(), resource=resource,
+            event = dict(audit_id=audit_key, status='intent', actor=actor, timestamp=now.isoformat(), resource=resource,
                          before_version=previous[resource]['version'],
                          after_version=collection['version'], changes=changes)
-            # Write-ahead audit: a failed audit must never activate an edit.
+            # Persist intent BEFORE activation. Never delete it on any failure:
+            # a failed PUT response cannot tell us whether the state was applied.
+            # Membership in applied_audits is authoritative after the writer ends;
+            # an absent ID during an in-flight/unknown request is still pending.
             s3.save_jsonl(audit_key, [event])
-            try:
-                s3.save_json(_STATE_KEY, state)
-            except Exception:
-                # No transaction support in the existing store; best-effort cleanup.
-                s3.delete_object(audit_key)
-                raise
+            state.setdefault('applied_audits', []).append(audit_key)
+            s3.save_json_cas(_STATE_KEY, state, version)
             return deepcopy(collection)
 
     def start_session(self, sid):
@@ -180,17 +184,23 @@ class Registry:
         """
         key = _session_key(sid)
         with _LOCK:
-            existing = s3.load_json(key)
+            existing = s3.load_json_strict(key)
             if existing is not None:
                 return _freeze(existing)
-            if s3.list_objects(f'sessions/{sid}/'):
+            if s3.list_objects_strict(f'sessions/{sid}/'):
                 raise MissingSnapshot('Session already exists without a readable snapshot; start a new session')
             state = self._state()
             snapshot = dict(sid=sid, created_at=datetime.now(timezone.utc).isoformat(),
                             prompt_set=state['prompts']['version'],
                             constants_version=state['constants']['version'],
                             constants=state['constants']['items'], prompts=state['prompts']['items'])
-            s3.save_json(key, snapshot)
+            try:
+                s3.save_json_cas(key, snapshot, None)
+            except s3.StorageConflict:
+                winner = s3.load_json_strict(key)
+                if winner is None:
+                    raise
+                return _freeze(winner)
             return _freeze(snapshot)
 
     def for_session(self, sid):

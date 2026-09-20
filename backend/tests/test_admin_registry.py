@@ -208,11 +208,13 @@ def test_storage_failure_does_not_activate_edit(monkeypatch):
     assert registry.registry.constants()['version'] == 1
     assert audits() == []
     with monkeypatch.context() as m:
-        m.setattr(s3, 'save_json', fail)
+        m.setattr(s3, 'save_json_cas', fail)
         with pytest.raises(OSError):
             registry.registry.edit('constants', {'alpha': .1})
     assert registry.registry.constants()['version'] == 1
-    assert audits() == []
+    intent, = audits()
+    assert intent['status'] == 'intent'
+    assert intent['audit_id'] not in registry.registry._state().get('applied_audits', [])
 
 
 def test_session_save_cannot_replace_sidecar(client):
@@ -227,3 +229,134 @@ def test_invalid_session_key_rejected(sid):
         registry.start_session(sid)
     with pytest.raises(ValueError):
         registry.for_session(sid)
+
+
+def _edit_worker(barrier, results, name, value):
+    # fork inherits the real test directory, but has its own registry RLock.
+    original = s3.save_jsonl
+
+    def synchronized_audit(*args, **kwargs):
+        original(*args, **kwargs)
+        barrier.wait(timeout=10)
+
+    s3.save_jsonl = synchronized_audit
+    try:
+        registry.Registry().edit('constants', {name: value})
+        results.put(('ok', name))
+    except Exception as exc:
+        results.put((type(exc).__name__, name))
+
+
+@pytest.mark.parametrize('initialized', [False, True])
+def test_major1_real_two_process_edits(initialized):
+    import multiprocessing
+
+    if initialized:
+        s3.save_json('admin/registry.json', registry._defaults())
+    ctx = multiprocessing.get_context('fork')
+    barrier, results = ctx.Barrier(2), ctx.Queue()
+    workers = [ctx.Process(target=_edit_worker, args=(barrier, results, name, value))
+               for name, value in [('alpha', .1), ('speculation_max', .2)]]
+    for worker in workers:
+        worker.start()
+    try:
+        for worker in workers:
+            worker.join(15)
+            assert worker.exitcode == 0
+        outcomes = [results.get(timeout=2) for _ in workers]
+        state = registry.Registry().constants()
+        for status, name in outcomes:
+            if status == 'ok':
+                assert state['items'][name]['value'] == {'alpha': .1, 'speculation_max': .2}[name], outcomes
+        assert sorted(status for status, _ in outcomes) == ['StorageConflict', 'ok']
+        intents = audits()
+        assert len(intents) == 2
+        applied = registry.Registry()._state()['applied_audits']
+        assert len(applied) == 1
+        assert sum(event['audit_id'] in applied for event in intents) == 1
+    finally:
+        for worker in workers:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join()
+        results.close()
+
+
+def test_major2_write_succeeded_response_failed(monkeypatch):
+    method = 'save_json_cas' if hasattr(s3, 'save_json_cas') else 'save_json'
+    original = getattr(s3, method)
+
+    def ambiguous_write(*args, **kwargs):
+        original(*args, **kwargs)
+        raise OSError('response lost after successful write')
+
+    monkeypatch.setattr(s3, method, ambiguous_write)
+    with pytest.raises(OSError):
+        registry.Registry().edit('constants', {'alpha': .1})
+    assert registry.Registry().constants()['items']['alpha']['value'] == .1
+    intent, = audits()
+    assert intent['audit_id'] in registry.Registry()._state()['applied_audits']
+    # Later edits retain evidence for the ambiguous earlier write.
+    monkeypatch.setattr(s3, method, original)
+    registry.Registry().edit('constants', {'speculation_max': .2})
+    assert intent['audit_id'] in registry.Registry()._state()['applied_audits']
+
+
+def test_major3_real_listing_failure_does_not_initialize(monkeypatch):
+    s3.save_json('sessions/legacy/session.json', {'bk': 'old'})
+    original = Path.iterdir
+
+    def broken_listing(path):
+        if path == s3._DATA_DIR / 'sessions/legacy':
+            raise OSError('listing unavailable')
+        return original(path)
+
+    # rglob silently suppresses some OS failures; emulate the existing S3 wrapper's
+    # [] fallback while the strict variant must expose the underlying failure.
+    def failed_s3_list(**kwargs):
+        raise OSError('listing unavailable')
+
+    monkeypatch.setattr(s3, 's3', SimpleNamespace(list_objects_v2=failed_s3_list))
+    monkeypatch.setattr(s3, 'list_objects', s3._s3_list_objects)
+    monkeypatch.setattr(Path, 'iterdir', broken_listing)
+    with pytest.raises(OSError, match='listing unavailable'):
+        registry.start_session('legacy')
+    assert s3.load_json('sessions/legacy/registry.json') is None
+
+
+def test_state_read_and_list_failure_never_defaults(monkeypatch):
+    s3.save_json('admin/registry.json', registry._defaults())
+    original = Path.read_bytes
+
+    def fail_read(path):
+        if path.name == 'registry.json':
+            raise OSError('read unavailable')
+        return original(path)
+
+    monkeypatch.setattr(Path, 'read_bytes', fail_read)
+    monkeypatch.setattr(s3, 'load_json', lambda key: None)
+    monkeypatch.setattr(s3, 'list_objects', lambda prefix: [])
+    with pytest.raises(OSError, match='read unavailable'):
+        registry.Registry().constants()
+
+
+def test_snapshot_create_conflict_returns_winner(monkeypatch):
+    original = s3.save_json_cas
+    winner = {'sid': 'race', 'constants_version': 99}
+
+    def race(key, data, version):
+        original(key, winner, None)
+        return original(key, data, version)
+
+    monkeypatch.setattr(s3, 'save_json_cas', race)
+    assert registry.start_session('race') == winner
+    assert s3.load_json_strict('sessions/race/registry.json') == winner
+
+
+def test_snapshot_read_failure_never_rebinds(monkeypatch):
+    registry.start_session('existing')
+    def unavailable(key):
+        raise OSError('snapshot unavailable')
+    monkeypatch.setattr(s3, 'load_json_strict', unavailable)
+    with pytest.raises(OSError):
+        registry.start_session('existing')

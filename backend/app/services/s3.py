@@ -1,4 +1,9 @@
+from contextlib import contextmanager
+import fcntl
+import hashlib
 import json
+import stat
+import tempfile
 import logging
 import os
 from pathlib import Path
@@ -26,6 +31,7 @@ def _local_path(key: str) -> Path:
 
 
 def _local_load_data(prefix: str) -> list[dict]:
+    """Legacy best-effort read: swallows file-read and per-line JSON failures; returns partial data."""
     base = _local_path(prefix)
     all_data: list[dict] = []
     if not base.exists():
@@ -52,16 +58,19 @@ def _local_save_jsonl(key: str, data: list[dict]) -> None:
     fp = _local_path(key)
     fp.parent.mkdir(parents=True, exist_ok=True)
     body = "\n".join(json.dumps(r, ensure_ascii=False) for r in data)
-    fp.write_text(body, encoding="utf-8")
+    with _local_key_lock(key):
+        _atomic_write(fp, body.encode("utf-8"))
 
 
 def _local_save_json(key: str, data: dict) -> None:
     fp = _local_path(key)
     fp.parent.mkdir(parents=True, exist_ok=True)
-    fp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    with _local_key_lock(key):
+        _atomic_write(fp, json.dumps(data, ensure_ascii=False).encode("utf-8"))
 
 
 def _local_load_json(key: str) -> dict | None:
+    """Legacy read: swallows read/decode failures and returns None, just as for absence."""
     fp = _local_path(key)
     try:
         if not fp.exists():
@@ -73,6 +82,7 @@ def _local_load_json(key: str) -> dict | None:
 
 
 def _local_list_objects(prefix: str) -> list[dict]:
+    """Legacy listing: pathlib predicates/globbing may suppress filesystem errors."""
     base = _local_path(prefix)
     if not base.exists():
         return []
@@ -87,6 +97,7 @@ def _local_list_objects(prefix: str) -> list[dict]:
 
 
 def _local_list_prefixes(prefix: str) -> list[str]:
+    """Legacy listing: pathlib predicates may suppress filesystem errors."""
     base = _local_path(prefix)
     if not base.exists() or not base.is_dir():
         return []
@@ -100,9 +111,11 @@ def _local_list_prefixes(prefix: str) -> list[str]:
 
 
 def _local_delete_object(key: str) -> None:
+    """Legacy delete: exists() may suppress stat errors; unlink failures propagate."""
     fp = _local_path(key)
-    if fp.exists():
-        fp.unlink()
+    with _local_key_lock(key):
+        if fp.exists():
+            fp.unlink()
 
 
 # ===========================================================================
@@ -120,6 +133,7 @@ s3 = None if _USE_LOCAL else _init_s3_client()
 
 
 def _s3_load_data(prefix: str) -> list[dict]:
+    """Legacy best-effort read: swallows listing/read and per-line JSON failures; returns partial data."""
     all_data: list[dict] = []
     try:
         resp = s3.list_objects_v2(Bucket=settings.s3_bucket, Prefix=prefix)
@@ -150,6 +164,7 @@ def _s3_save_json(key: str, data: dict) -> None:
 
 
 def _s3_load_json(key: str) -> dict | None:
+    """Legacy read: swallows all get/read/decode failures and returns None, just as for absence."""
     try:
         obj = s3.get_object(Bucket=settings.s3_bucket, Key=key)
         return json.loads(obj["Body"].read().decode("utf-8"))
@@ -159,6 +174,7 @@ def _s3_load_json(key: str) -> dict | None:
 
 
 def _s3_list_objects(prefix: str) -> list[dict]:
+    """Legacy listing: swallows all listing failures and returns an empty list."""
     try:
         resp = s3.list_objects_v2(Bucket=settings.s3_bucket, Prefix=prefix)
         return resp.get("Contents", [])
@@ -168,6 +184,7 @@ def _s3_list_objects(prefix: str) -> list[dict]:
 
 
 def _s3_list_prefixes(prefix: str) -> list[str]:
+    """Legacy listing: swallows all listing failures and returns an empty list."""
     try:
         resp = s3.list_objects_v2(
             Bucket=settings.s3_bucket, Prefix=prefix, Delimiter="/"
@@ -204,3 +221,141 @@ else:
     list_prefixes = _s3_list_prefixes
     delete_object = _s3_delete_object
     logger.info("Storage backend: S3 (%s)", settings.s3_bucket)
+
+
+class StorageConflict(RuntimeError):
+    """The expected object version no longer matches; no write was applied."""
+
+
+@contextmanager
+def _local_key_lock(key: str):
+    # Stable lock inode separate from replaceable objects and public listings.
+    root = _DATA_DIR.resolve()
+    lock_dir = root.parent / ('.' + root.name + '-storage-locks')
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    name = hashlib.sha256(str(_local_path(key).resolve()).encode()).hexdigest()
+    with (lock_dir / name).open('a+b') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _atomic_write(path: Path, body: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.storage-', delete=False) as out:
+            temporary = out.name
+            out.write(body)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if temporary is not None:
+            Path(temporary).unlink(missing_ok=True)
+
+
+def _local_bytes(key: str) -> bytes | None:
+    try:
+        return _local_path(key).read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _version(body: bytes | None) -> str | None:
+    return hashlib.sha256(body).hexdigest() if body is not None else None
+
+
+def load_json_versioned(key: str) -> tuple[dict | None, str | None]:
+    """Strict read plus opaque CAS token; (None, None) means absent only.
+
+    Local tokens hash the exact bytes read (no mtime granularity/size collisions).
+    S3 tokens are ETags from that same GET. All other failures propagate.
+    Stored JSON null/non-objects are invalid, never treated as absence.
+    """
+    if _USE_LOCAL:
+        body = _local_bytes(key)
+        if body is None:
+            return None, None
+        token = _version(body)
+    else:
+        from botocore.exceptions import ClientError
+        try:
+            obj = s3.get_object(Bucket=settings.s3_bucket, Key=key)
+        except ClientError as exc:
+            if exc.response['Error']['Code'] == 'NoSuchKey':
+                return None, None
+            raise
+        try:
+            body = obj['Body'].read()
+        finally:
+            obj['Body'].close()
+        token = obj['ETag']
+    data = json.loads(body)
+    if not isinstance(data, dict):
+        raise ValueError(f'Expected JSON object: {key}')
+    return data, token
+
+
+def load_json_strict(key: str) -> dict | None:
+    """Return None only for absence; propagate storage and decoding failures."""
+    return load_json_versioned(key)[0]
+
+
+def list_objects_strict(prefix: str) -> list[dict]:
+    """Complete listing; errors propagate rather than masquerading as absence."""
+    if not _USE_LOCAL:
+        result = []
+        paginator = s3.get_paginator('list_objects_v2')
+        for page in paginator.paginate(Bucket=settings.s3_bucket, Prefix=prefix):
+            result.extend(page.get('Contents', []))
+        return result
+    base = _local_path(prefix)
+    try:
+        mode = base.stat().st_mode
+    except FileNotFoundError:
+        return []
+    target = base if stat.S_ISDIR(mode) else base.parent
+    result = []
+
+    def walk(directory):
+        for child in sorted(directory.iterdir()):
+            mode = child.stat().st_mode
+            if stat.S_ISDIR(mode):
+                walk(child)
+            elif stat.S_ISREG(mode):
+                result.append({'Key': str(child.relative_to(_DATA_DIR))})
+
+    walk(target)
+    return result
+
+
+def save_json_cas(key: str, data: dict, expected_version: str | None) -> None:
+    """Write only if version matches; None means create only if absent.
+
+    StorageConflict guarantees this attempt did not write. Other exceptions may
+    have an unknown outcome (e.g. response lost after PUT); callers must reconcile.
+    Legacy save_json remains unconditional. Local mutations share this key lock.
+    """
+    body = json.dumps(data, ensure_ascii=False).encode('utf-8')
+    if _USE_LOCAL:
+        with _local_key_lock(key):
+            if _version(_local_bytes(key)) != expected_version:
+                raise StorageConflict(f'Object changed: {key}')
+            _atomic_write(_local_path(key), body)
+        return
+    from botocore.exceptions import ClientError
+    condition = {'IfNoneMatch': '*'} if expected_version is None else {'IfMatch': expected_version}
+    try:
+        s3.put_object(Bucket=settings.s3_bucket, Key=key, Body=body, **condition)
+    except ClientError as exc:
+        if exc.response['Error']['Code'] in {'PreconditionFailed', 'ConditionalRequestConflict'}:
+            raise StorageConflict(f'Object changed: {key}') from exc
+        raise
