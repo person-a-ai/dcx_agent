@@ -76,9 +76,11 @@ export default function StartPage() {
       return;
     }
     if (result.warnings?.some((warning) =>
-      warning.code === "registry_snapshot_unavailable" || warning.code === "registry_snapshot_missing"
+      warning.code === "registry_snapshot_missing"
     )) {
       alert("세션은 저장됐지만 이 세션의 설정은 고정되지 않았습니다. 설정이 필요한 작업을 진행하려면 새 세션을 시작해 주세요.");
+    } else if (result.warnings?.some((warning) => warning.code === "registry_snapshot_unavailable")) {
+      alert("세션은 저장됐지만 설정 고정 여부를 확인하지 못했습니다.");
     }
     router.push("/pipeline/keywords");
   };

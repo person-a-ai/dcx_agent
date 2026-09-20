@@ -191,24 +191,36 @@ class Registry:
         Direct callers reserve an empty body. If publication fails after body
         creation (including process death), leave it unpinned; never reread live
         settings to repair it. An already-running owner may publish only the
-        configuration captured before that first body creation.
+        configuration captured at request entry, before any absence checks.
         """
         key = _session_key(sid)
+        # Capture before storage checks or waiting for another local request.
+        # DELETE may remove the body while this request is delayed (ABA), but
+        # cannot erase this independent observation or replace it with edits
+        # made after another worker's body-only save.
+        capture_error = None
+        try:
+            state = deepcopy(self._state())
+        except Exception as exc:
+            # An existing pin remains usable during a live-registry outage.
+            # A new session must fail closed; never retry capture after checks.
+            capture_error = exc
         with _LOCK:
             existing = s3.load_json_strict(key)
             if existing is not None:
                 return _freeze(existing)
             if s3.list_objects_strict(f'sessions/{sid}/'):
                 raise MissingSnapshot('Session already exists without a readable snapshot; start a new session')
-            state = self._state()
+            if capture_error is not None:
+                raise capture_error
             snapshot = dict(sid=sid, created_at=datetime.now(timezone.utc).isoformat(),
                             prompt_set=state['prompts']['version'],
                             constants_version=state['constants']['version'],
                             constants=state['constants']['items'], prompts=state['prompts']['items'])
-            # The body key is the shared first-save decision, including the
-            # route's unconditional body-only fallback on storage failure. An
-            # absence check on the sidecar cannot arbitrate that race. Capture
-            # config BEFORE this atomic create; only its winner may publish it.
+            # While present, the body key arbitrates first-save ownership,
+            # including the route's body-only fallback on storage failure.
+            # Sidecar absence alone cannot arbitrate that race. Only the body
+            # create's winner may publish the config captured at request entry.
             # A failed/ambiguous create is never retried with current config.
             try:
                 s3.save_json_cas(f'sessions/{sid}/session.json',

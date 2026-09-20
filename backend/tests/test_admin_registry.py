@@ -269,6 +269,24 @@ def test_save_legacy_session_preserves_data_without_rebinding(client):
     assert client.get('/api/session/legacy/registry').status_code == 409
 
 
+def test_existing_snapshot_survives_live_registry_capture_failure(client, monkeypatch):
+    registry.start_session('already-pinned')
+    original_bytes = (s3._DATA_DIR / 'sessions/already-pinned/registry.json').read_bytes()
+    original_read = s3.load_json_versioned
+
+    def unavailable(key):
+        if key == 'admin/registry.json':
+            raise OSError('live registry unavailable')
+        return original_read(key)
+
+    monkeypatch.setattr(s3, 'load_json_versioned', unavailable)
+    assert client.post('/save-session', json={
+        'sid': 'already-pinned', 'data': {'step': 2}}).json() == {
+            'status': 'saved', 'warnings': []}
+    assert s3.load_json_strict('sessions/already-pinned/session.json') == {'step': 2}
+    assert (s3._DATA_DIR / 'sessions/already-pinned/registry.json').read_bytes() == original_bytes
+
+
 @pytest.mark.parametrize('failure', ['read', 'list', 'state', 'write', 'snapshot_write'])
 def test_save_session_snapshot_failure_does_not_lose_data(client, monkeypatch, failure):
     original_cas = s3.save_json_cas
@@ -471,8 +489,9 @@ def test_snapshot_read_failure_never_rebinds(monkeypatch):
 
 
 @pytest.mark.parametrize('pause_at', ['list', 'before_create', 'after_create'])
-def test_delayed_worker_cannot_pin_after_body_only_save(client, monkeypatch, pause_at):
-    """A pauses after absence checks; B saves unpinned; edit; A resumes."""
+@pytest.mark.parametrize('delete_body', [False, True])
+def test_delayed_worker_cannot_pin_after_body_only_save(client, monkeypatch, pause_at, delete_body):
+    """A pauses; B saves unpinned; optionally DELETE; edit; A resumes."""
     from concurrent.futures import ThreadPoolExecutor
     from copy import deepcopy
     from threading import Event, RLock, local
@@ -509,6 +528,10 @@ def test_delayed_worker_cannot_pin_after_body_only_save(client, monkeypatch, pau
         with storage_lock:
             objects[key] = deepcopy(value)
 
+    def delete(key):
+        with storage_lock:
+            del objects[key]
+
     def pause():
         checked.set()
         assert resume.wait(10)
@@ -541,6 +564,7 @@ def test_delayed_worker_cannot_pin_after_body_only_save(client, monkeypatch, pau
     monkeypatch.setattr(s3, 'save_jsonl', save)
     monkeypatch.setattr(s3, 'list_objects_strict', listing)
     monkeypatch.setattr(sessions, 'save_json', save)
+    monkeypatch.setattr(sessions, 'delete_object', delete)
     original_normalize = sessions._normalize_known_insights
 
     def normalize(data):
@@ -562,6 +586,10 @@ def test_delayed_worker_cannot_pin_after_body_only_save(client, monkeypatch, pau
                 {'code': 'registry_snapshot_unavailable'}]}
             assert read('sessions/interleaved/session.json') == {'step': 'B'}
             assert client.get('/api/session/interleaved/registry').status_code == 409
+            if delete_body:
+                assert client.delete('/delete-session/interleaved').json() == {'status': 'ok'}
+                assert read('sessions/interleaved/session.json') is None
+                assert read('sessions/interleaved/registry.json') is None
             assert client.put('/api/admin/constants', json={
                 'updates': {'alpha': .07}}).status_code == 200
         finally:
@@ -570,8 +598,8 @@ def test_delayed_worker_cannot_pin_after_body_only_save(client, monkeypatch, pau
     snapshot = client.get('/api/session/interleaved/registry')
     print('delayed save:', result, 'snapshot:', snapshot.status_code,
           'alpha:', snapshot.json().get('constants', {}).get('alpha', {}).get('value'))
-    if pause_at == 'after_create':
-        # A's real initial body and observed config preceded B and the edit.
+    if pause_at == 'after_create' or delete_body:
+        # Deletion cannot erase A's request-local observation before B's save.
         assert snapshot.status_code == 200
         assert snapshot.json()['constants']['alpha']['value'] == .03
         assert result == {'status': 'saved', 'warnings': []}
