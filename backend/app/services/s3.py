@@ -30,8 +30,25 @@ def _local_path(key: str) -> Path:
     return _DATA_DIR / key
 
 
+def _internal_key(key: str) -> bool:
+    # Reserved in every path component: artifacts must never use .storage-*.
+    # All local mutations reject these names; reads also hide crash leftovers.
+    return any(part.startswith('.storage-') for part in Path(key).parts)
+
+
+def _internal_path(path: Path) -> bool:
+    return _internal_key(str(path.relative_to(_DATA_DIR)))
+
+
+def _validate_local_key(key: str) -> None:
+    if _internal_key(key):
+        raise ValueError(f'Local storage name is reserved: {key}')
+
+
 def _local_load_data(prefix: str) -> list[dict]:
     """Legacy best-effort read: swallows file-read and per-line JSON failures; returns partial data."""
+    if _internal_key(prefix):
+        return []
     base = _local_path(prefix)
     all_data: list[dict] = []
     if not base.exists():
@@ -39,7 +56,7 @@ def _local_load_data(prefix: str) -> list[dict]:
     # If prefix points to a directory, read all files inside
     target = base if base.is_dir() else base.parent
     for fp in sorted(target.iterdir()):
-        if not fp.is_file():
+        if _internal_path(fp) or not fp.is_file():
             continue
         try:
             text = fp.read_text(encoding="utf-8").strip()
@@ -55,6 +72,7 @@ def _local_load_data(prefix: str) -> list[dict]:
 
 
 def _local_save_jsonl(key: str, data: list[dict]) -> None:
+    _validate_local_key(key)
     fp = _local_path(key)
     fp.parent.mkdir(parents=True, exist_ok=True)
     body = "\n".join(json.dumps(r, ensure_ascii=False) for r in data)
@@ -63,6 +81,7 @@ def _local_save_jsonl(key: str, data: list[dict]) -> None:
 
 
 def _local_save_json(key: str, data: dict) -> None:
+    _validate_local_key(key)
     fp = _local_path(key)
     fp.parent.mkdir(parents=True, exist_ok=True)
     with _local_key_lock(key):
@@ -71,6 +90,8 @@ def _local_save_json(key: str, data: dict) -> None:
 
 def _local_load_json(key: str) -> dict | None:
     """Legacy read: swallows read/decode failures and returns None, just as for absence."""
+    if _internal_key(key):
+        return None
     fp = _local_path(key)
     try:
         if not fp.exists():
@@ -83,13 +104,15 @@ def _local_load_json(key: str) -> dict | None:
 
 def _local_list_objects(prefix: str) -> list[dict]:
     """Legacy listing: pathlib predicates/globbing may suppress filesystem errors."""
+    if _internal_key(prefix):
+        return []
     base = _local_path(prefix)
     if not base.exists():
         return []
     target = base if base.is_dir() else base.parent
     results = []
     for fp in sorted(target.rglob("*")):
-        if fp.is_file():
+        if not _internal_path(fp) and fp.is_file():
             # Return S3-compatible format: {"Key": "relative/path"}
             rel = str(fp.relative_to(_DATA_DIR))
             results.append({"Key": rel})
@@ -98,12 +121,14 @@ def _local_list_objects(prefix: str) -> list[dict]:
 
 def _local_list_prefixes(prefix: str) -> list[str]:
     """Legacy listing: pathlib predicates may suppress filesystem errors."""
+    if _internal_key(prefix):
+        return []
     base = _local_path(prefix)
     if not base.exists() or not base.is_dir():
         return []
     prefixes = []
     for d in sorted(base.iterdir()):
-        if d.is_dir():
+        if not _internal_path(d) and d.is_dir():
             rel = str(d.relative_to(_DATA_DIR))
             # Match S3 format: ends with "/"
             prefixes.append(rel + "/")
@@ -224,14 +249,23 @@ else:
 
 
 class StorageConflict(RuntimeError):
-    """The expected object version no longer matches; no write was applied."""
+    """Version mismatch observed locally or in an S3 request with zero SDK retries.
+
+    This says nothing about earlier caller attempts or concurrent writers.
+    Retried S3 condition failures are StorageOutcomeUnknown instead.
+    """
+
+
+class StorageOutcomeUnknown(RuntimeError):
+    """A conditional write may have applied; reconcile state before retrying."""
 
 
 @contextmanager
 def _local_key_lock(key: str):
     # Stable lock inode separate from replaceable objects and public listings.
+    _validate_local_key(key)
     root = _DATA_DIR.resolve()
-    lock_dir = root.parent / ('.' + root.name + '-storage-locks')
+    lock_dir = root / '.storage-locks'
     lock_dir.mkdir(parents=True, exist_ok=True)
     name = hashlib.sha256(str(_local_path(key).resolve()).encode()).hexdigest()
     with (lock_dir / name).open('a+b') as handle:
@@ -244,25 +278,40 @@ def _local_key_lock(key: str):
 
 def _atomic_write(path: Path, body: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        mode = None
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.storage-', delete=False) as out:
             temporary = out.name
             out.write(body)
             out.flush()
+            if mode is not None:
+                os.fchmod(out.fileno(), mode)
             os.fsync(out.fileno())
         os.replace(temporary, path)
-        directory = os.open(path.parent, os.O_RDONLY)
+        # Replacement has committed. A durability failure cannot undo it and
+        # must not present an applied write as a failed mutation to the caller.
+        temporary = None
         try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError:
+            logger.warning('Write applied to %s; directory durability not confirmed',
+                           path, exc_info=True)
     finally:
         if temporary is not None:
             Path(temporary).unlink(missing_ok=True)
 
 
 def _local_bytes(key: str) -> bytes | None:
+    if _internal_key(key):
+        return None
     try:
         return _local_path(key).read_bytes()
     except FileNotFoundError:
@@ -317,6 +366,8 @@ def list_objects_strict(prefix: str) -> list[dict]:
         for page in paginator.paginate(Bucket=settings.s3_bucket, Prefix=prefix):
             result.extend(page.get('Contents', []))
         return result
+    if _internal_key(prefix):
+        return []
     base = _local_path(prefix)
     try:
         mode = base.stat().st_mode
@@ -327,6 +378,8 @@ def list_objects_strict(prefix: str) -> list[dict]:
 
     def walk(directory):
         for child in sorted(directory.iterdir()):
+            if _internal_path(child):
+                continue
             mode = child.stat().st_mode
             if stat.S_ISDIR(mode):
                 walk(child)
@@ -340,8 +393,11 @@ def list_objects_strict(prefix: str) -> list[dict]:
 def save_json_cas(key: str, data: dict, expected_version: str | None) -> None:
     """Write only if version matches; None means create only if absent.
 
-    StorageConflict guarantees this attempt did not write. Other exceptions may
-    have an unknown outcome (e.g. response lost after PUT); callers must reconcile.
+    StorageConflict reports a local mismatch or an S3 condition failure with
+    zero SDK retries. Retried/unknown retry-count condition failures and transport
+    failures raise StorageOutcomeUnknown; callers must reconcile before retrying.
+    Local directory fsync failure after replace logs a durability warning and
+    returns success because the write is already visible (crash durability unknown).
     Legacy save_json remains unconditional. Local mutations share this key lock.
     """
     body = json.dumps(data, ensure_ascii=False).encode('utf-8')
@@ -351,11 +407,18 @@ def save_json_cas(key: str, data: dict, expected_version: str | None) -> None:
                 raise StorageConflict(f'Object changed: {key}')
             _atomic_write(_local_path(key), body)
         return
-    from botocore.exceptions import ClientError
+    from botocore.exceptions import BotoCoreError, ClientError
     condition = {'IfNoneMatch': '*'} if expected_version is None else {'IfMatch': expected_version}
     try:
         s3.put_object(Bucket=settings.s3_bucket, Key=key, Body=body, **condition)
     except ClientError as exc:
         if exc.response['Error']['Code'] in {'PreconditionFailed', 'ConditionalRequestConflict'}:
-            raise StorageConflict(f'Object changed: {key}') from exc
+            retries = exc.response.get('ResponseMetadata', {}).get('RetryAttempts')
+            if retries == 0:
+                raise StorageConflict(f'Object changed: {key}') from exc
+            raise StorageOutcomeUnknown(f'Conditional write outcome unknown: {key}') from exc
+        if exc.response.get('ResponseMetadata', {}).get('RetryAttempts') != 0:
+            raise StorageOutcomeUnknown(f'Write outcome unknown: {key}') from exc
         raise
+    except BotoCoreError as exc:
+        raise StorageOutcomeUnknown(f'Write outcome unknown: {key}') from exc

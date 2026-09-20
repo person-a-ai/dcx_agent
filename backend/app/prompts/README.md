@@ -56,12 +56,42 @@ These are structural validation bounds, not claims of empirically optimal values
 All reads/writes use `app.services.s3`. The current state is `admin/registry.json`;
 audits are `admin/audit/{UTC timestamp}_{unique suffix}.jsonl`. Each audit records
 actor, timestamp, resource, versions and per-entry before/after values.
-Audit writes precede activation; failed validation writes nothing. Failed state
-writes trigger best-effort audit cleanup. The existing store has no transactions
-or conditional writes: process crashes can leave orphan audits, ambiguous write
-failures can leave state/audit disagreement, and multi-process writers are not
-serialized. The registry lock only serializes threads in one process; deployment
-must use one writer until the controller provides cross-process coordination.
-Also, existing storage reads swallow errors: a listed but unreadable registry is
-rejected, but simultaneous load/list failures cannot be distinguished from a
-fresh store. These limitations require storage-layer work outside T12a ownership.
+Audit intents precede activation and are never deleted on a failed or ambiguous
+state write. State stores `applied_audits` in the same CAS write as the values;
+that membership confirms application after the writer finishes. An intent alone
+does not confirm activation. Validation failures write nothing. Strict JSON reads
+and complete strict object listings propagate errors rather than initialize an
+empty registry on an outage. The legacy `load_data` JSONL reader still skips bad
+lines and may return partial data; it is not a strict loader.
+
+Local CAS uses a content hash and a per-key cross-process file lock. Locks live
+inside the data root at `.storage-locks/`, so the parent mount need not be writable.
+Every local key component beginning `.storage-` is reserved: local mutations
+reject it, and all local data/JSON reads and object/prefix listings hide it,
+including strict variants and abandoned temporary files. Out-of-band producers
+must obey this reservation too; pre-existing artifacts using it become hidden.
+Temporary writes stay in the destination directory for atomic replacement.
+Existing permission bits are copied with `os.fchmod`, matching `save_records` in
+`scripts/migrate_doc_id.py`; new files retain the temporary file's private mode.
+After replace, directory open/fsync/close errors log a durability warning and
+return success: the new value is already visible and reporting ordinary failure
+would invite an unsafe retry. Persistence across a machine crash is then unknown.
+File fsync or replace failures before application still propagate.
+
+S3 CAS uses ETag conditions. Only condition failures with SDK `RetryAttempts == 0`
+are `StorageConflict`. A condition failure after retries (or with missing retry
+metadata) is `StorageOutcomeUnknown`: an earlier PUT may have applied before its
+response was lost. Transport/SDK errors and other failed responses with uncertain
+retry history also use that exception, preserving the original cause. Keeping SDK
+retries avoids changing the shared client's behavior; classification conservatively
+requires callers to reconcile unknown outcomes instead of assuming no write.
+No multi-key transaction is provided. Conflict-to-HTTP-409 mapping remains for the
+API round; no new API mapping is supplied here.
+
+Deployment must stop every old worker before enabling this format and locking
+protocol (including workers using the previous sibling lock directory). An old
+worker can overwrite new edits/audit IDs, and old code may reject `applied_audits`.
+Code-only rollback is unsafe; rollback needs a coordinated state/worker procedure.
+Orphan intents and temporary files may remain on disk, per-key lock files accumulate,
+and `applied_audits` grows with edit history. Cleanup and compaction require separate
+coordination; removing active lock files can break mutual exclusion.
