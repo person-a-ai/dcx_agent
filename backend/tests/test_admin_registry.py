@@ -1,0 +1,229 @@
+"""Registry contract, real local-storage/API integration and prompt parity."""
+import ast
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.services import registry, s3
+from app.main import app
+
+
+@pytest.fixture
+def client():
+    return TestClient(app)
+
+
+def audits():
+    return s3.load_data('admin/audit/')
+
+
+def test_ten_constants_metadata(client):
+    body = client.get('/api/admin/constants').json()
+    assert body['version'] == 1
+    expected = dict(alpha=.03, k_scan_range={'min': 3, 'max': 14}, edge_percentile=90,
+                    combo_rarity_threshold=.60, alpha_known_penalty=.50,
+                    beta_rarity_bonus=.30, coverage_min={'required': 4, 'total': 6},
+                    lexical_overlap_min=.40, speculation_max=.30, satisfaction_min_n=20)
+    assert {k: v['value'] for k, v in body['items'].items()} == expected
+    for item in body['items'].values():
+        assert item['provisional'] is True
+        assert all(item[k] for k in ('step', 'description', 'type', 'range'))
+
+
+@pytest.mark.parametrize('name,value', [
+    ('alpha', 0), ('alpha', 1), ('alpha', True), ('alpha', '0.1'),
+    ('edge_percentile', 101), ('combo_rarity_threshold', -.1),
+    ('alpha_known_penalty', 2), ('beta_rarity_bonus', -1),
+    ('lexical_overlap_min', 1.1), ('speculation_max', -.1),
+    ('satisfaction_min_n', 0), ('satisfaction_min_n', 1.5),
+    ('k_scan_range', {'min': 14, 'max': 3}), ('k_scan_range', {'min': 1, 'max': 14}),
+    ('k_scan_range', {'min': 3, 'max': 14, 'extra': 1}),
+    ('coverage_min', {'required': 7, 'total': 6}),
+    ('coverage_min', {'required': 4, 'total': 0}), ('missing', .1),
+])
+def test_rejected_edit_has_no_write_or_audit(client, name, value):
+    before = client.get('/api/admin/constants').json()
+    response = client.put('/api/admin/constants', json={'updates': {name: value}})
+    assert response.status_code == 422
+    assert client.get('/api/admin/constants').json() == before
+    assert audits() == []
+    assert s3.list_objects('admin/') == []
+
+
+def test_versions_audit_and_restart(client):
+    response = client.put('/api/admin/constants', json={'actor': 'tester', 'updates': {'alpha': .05}})
+    assert response.status_code == 200
+    assert response.json()['version'] == 2
+    record, = audits()
+    assert record['actor'] == 'tester'
+    assert record['timestamp'] and record['resource'] == 'constants'
+    assert record['changes'] == {'alpha': {'before': .03, 'after': .05}}
+    assert (record['before_version'], record['after_version']) == (1, 2)
+    assert registry.Registry().constants()['items']['alpha']['value'] == .05
+    assert client.get('/api/admin/prompts').json()['version'] == 1
+    client.put('/api/admin/constants', json={'updates': {'speculation_max': .2}})
+    assert audits()[-1]['actor'] is None
+
+
+def test_session_consumer_integration(client):
+    # A non-admin pipeline consumer invokes the production consumption API.
+    consumer = FastAPI()
+
+    @consumer.get('/analysis/{sid}')
+    def analysis(sid: str):
+        from app.services.cam import grade_cell
+
+        snap = registry.for_session(sid)
+        grade = grade_cell({'text': 'watch running'}, [{'doc_id': 'd_1', 'quote': 'watch'}],
+                          lexical_overlap_min=snap['constants']['lexical_overlap_min']['value'])
+        return {'alpha': snap['constants']['alpha']['value'],
+                'prompt_set': snap['prompt_set'],
+                'prompt': snap['prompts']['cam.describe']['template'], 'grade': grade['grade']}
+
+    old = registry.start_session('old')
+    prompt = old['prompts']['cam.describe']['template']
+    client.put('/api/admin/constants', json={'updates': {'alpha': .07, 'lexical_overlap_min': .8}})
+    result = client.put('/api/admin/prompts', json={'updates': {'cam.describe': prompt + '\nBe concise.'}})
+    assert result.status_code == 200
+    assert result.json()['version'] == 2
+    with TestClient(consumer) as api:
+        assert api.get('/analysis/old').json() == {
+            'alpha': .03, 'prompt_set': 1, 'prompt': prompt, 'grade': 'confirmed'}
+        registry.start_session('new')
+        assert api.get('/analysis/new').json()['alpha'] == .07
+        assert api.get('/analysis/new').json()['prompt_set'] == 2
+        assert api.get('/analysis/new').json()['grade'] == 'inferred'
+    assert registry.start_session('old') == old  # Cannot rebind an existing session.
+    assert registry.Registry().for_session('old') == old
+    with pytest.raises(TypeError):
+        old['constants']['alpha']['value'] = .9
+    with pytest.raises(TypeError):
+        old['constants']['k_scan_range']['value']['min'] = 9
+    with pytest.raises(TypeError):
+        old['prompts']['cam.describe']['template'] = 'changed'
+    assert client.get('/api/session/old/registry').json()['prompt_set'] == 1
+
+
+def test_legacy_session_is_explicit_failure(client):
+    s3.save_json('sessions/legacy/session.json', {'bk': 'old'})
+    with pytest.raises(registry.MissingSnapshot):
+        registry.for_session('legacy')
+    with pytest.raises(registry.MissingSnapshot):
+        registry.start_session('legacy')
+    assert client.get('/api/session/legacy/registry').status_code == 409
+    assert s3.load_json('sessions/legacy/registry.json') is None
+
+
+def test_prompt_validation_and_audit(client):
+    before = client.get('/api/admin/prompts').json()
+    template = before['items']['cam.describe']['template']
+    for bad in [template + '{unknown}', template + '{schema.__class__}',
+                template.replace('{schema}', ''), template + '{schema!r}',
+                template + '{schema:{unknown}}', '{', '', 5]:
+        assert client.put('/api/admin/prompts', json={'updates': {'cam.describe': bad}}).status_code == 422
+    assert audits() == []
+    assert client.get('/api/admin/prompts').json() == before
+    edited = template + '\nUse short sentences.'
+    assert client.put('/api/admin/prompts', json={'updates': {'cam.describe': edited}}).status_code == 200
+    record, = audits()
+    assert record['resource'] == 'prompts'
+    assert record['changes']['cam.describe'] == {'before': template, 'after': edited}
+    assert record['actor'] is None and record['timestamp']
+    assert registry.Registry().prompts()['items']['cam.describe']['template'] == edited
+
+
+@pytest.mark.parametrize('populated', [False, True])
+def test_externalized_prompts_equal_source_strings(populated):
+    root = Path(__file__).parents[1]
+    entries = registry.Registry().prompts()['items']
+    assert len(entries) == 10
+    # Evaluate only checked-in source expressions in tests, never stored/admin templates.
+    context = dict(bk='워치', problem_def='', target_desc='러너', existing_str='없음',
+                   req=SimpleNamespace(bk='워치', category='감각', problemDef=''),
+                   pipeline_ctx='', persona_info='', cluster_info='', rag_context='검색',
+                   query='질문', persona_json='[]', cluster_samples='', j=0, text='원문',
+                   json=json, _Draft=SimpleNamespace(model_json_schema=lambda: {'type': 'object'}),
+                   actions={'a': {'action_id': 'a'}}, scopes={'a': []}, exc=ValueError('bad'))
+    if populated:
+        context.update(problem_def='러닝 {경험}', pipeline_ctx='단계 10', persona_info='페르소나',
+                       cluster_info='클러스터', cluster_samples='샘플',
+                       req=SimpleNamespace(bk='워치', category='감각', problemDef='운동'))
+    seen = set()
+    for entry in entries.values():
+        tree = ast.parse((root / entry['source']).read_text())
+        node = next(n for n in ast.walk(tree) if isinstance(n, (ast.Assign, ast.AugAssign))
+                    and n.lineno == entry['line'])
+        original = eval(compile(ast.Expression(node.value), '<checked-in-prompt>', 'eval'), context)
+        bindings = {key: eval(expr, context) for key, expr in entry['bindings'].items()}
+        assert entry['template'].format_map(bindings) == original
+        assert entry['runtime_wired'] is False
+        seen.add((entry['source'], entry['line']))
+    # Discover all prompt assignments independently so omissions fail too.
+    discovered = set()
+    for file in ['services/claude.py', 'utils/text.py', 'services/cam.py', 'routers/keywords.py', 'routers/chat.py']:
+        source = 'app/' + file
+        for node in ast.walk(ast.parse((root / source).read_text())):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AugAssign) else []
+            if any(isinstance(t, ast.Name) and t.id == 'prompt' for t in targets):
+                discovered.add((source, node.lineno))
+    assert seen == discovered
+
+
+def test_inline_fstrings_read_only(client):
+    items = client.get('/api/admin/prompts').json()['items']
+    readonly = {k: v for k, v in items.items() if v['read_only']}
+    assert len(readonly) == 7
+    for name, item in readonly.items():
+        assert client.put('/api/admin/prompts', json={
+            'updates': {name: item['template'] + 'changed'}}).status_code == 422
+    assert audits() == []
+
+
+def test_batch_validation_is_atomic(client):
+    response = client.put('/api/admin/constants', json={'updates': {'alpha': .1, 'speculation_max': 2}})
+    assert response.status_code == 422
+    assert registry.registry.constants()['items']['alpha']['value'] == .03
+    assert audits() == []
+
+
+@pytest.mark.parametrize('value', [float('nan'), float('inf'), -float('inf')])
+def test_nonfinite_rejected(value):
+    with pytest.raises(ValueError):
+        registry.registry.edit('constants', {'alpha': value})
+    assert audits() == []
+
+
+def test_storage_failure_does_not_activate_edit(monkeypatch):
+    def fail(*args, **kwargs):
+        raise OSError('storage unavailable')
+
+    with monkeypatch.context() as m:
+        m.setattr(s3, 'save_jsonl', fail)
+        with pytest.raises(OSError):
+            registry.registry.edit('constants', {'alpha': .1})
+    assert registry.registry.constants()['version'] == 1
+    assert audits() == []
+    with monkeypatch.context() as m:
+        m.setattr(s3, 'save_json', fail)
+        with pytest.raises(OSError):
+            registry.registry.edit('constants', {'alpha': .1})
+    assert registry.registry.constants()['version'] == 1
+    assert audits() == []
+
+
+def test_session_save_cannot_replace_sidecar(client):
+    snapshot = registry.start_session('saved')
+    assert client.post('/save-session', json={'sid': 'saved', 'data': {'bk': 'watch'}}).status_code == 200
+    assert registry.for_session('saved') == snapshot
+
+
+@pytest.mark.parametrize('sid', ['../escape', '', 'a/b', '..', 'a.b'])
+def test_invalid_session_key_rejected(sid):
+    with pytest.raises(ValueError):
+        registry.start_session(sid)
+    with pytest.raises(ValueError):
+        registry.for_session(sid)

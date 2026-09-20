@@ -3,6 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.routers import (
+    admin,
     sessions,
     keywords,
     crawling,
@@ -30,6 +31,7 @@ app.add_middleware(
 )
 
 app.include_router(sessions.router)
+app.include_router(admin.router)
 app.include_router(keywords.router)
 app.include_router(crawling.router)
 app.include_router(preprocessing.router)
