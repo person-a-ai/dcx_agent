@@ -14,6 +14,9 @@ from app.routers import (
     personas,
     chat,
     search,
+    evidence,
+    cam,
+    insight,
 )
 
 app = FastAPI(title="DCX Pipeline API")
@@ -37,6 +40,9 @@ app.include_router(embedding.router)
 app.include_router(personas.router)
 app.include_router(chat.router)
 app.include_router(search.router)
+app.include_router(evidence.router)
+app.include_router(cam.router)
+app.include_router(insight.router)
 
 
 @app.get("/health")

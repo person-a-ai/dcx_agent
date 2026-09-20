@@ -150,16 +150,20 @@ def test_collect_syncs_derived_document_contexts_before_search(inputs, monkeypat
 def test_collect_mapping_failure_prevents_search_and_save(inputs, monkeypatch, implemented):
     source = {k: v for k, v in inputs.items() if k != 'actions'}
     monkeypatch.setattr(evidence, 'load_inputs', lambda *args: source)
-    if implemented:
-        monkeypatch.setattr(pinecone_svc, 'update_context_mappings',
-                            Mock(side_effect=RuntimeError('metadata update failed')))
+    # False originally expected a NotImplementedError stub (see Lane B notes).
+    # T4 integration implemented it; inject a connection failure instead so both
+    # branches still verify fail-closed collection without contacting Pinecone.
+    failure = (RuntimeError('metadata update failed') if implemented
+               else ConnectionError('metadata connection failed'))
+    monkeypatch.setattr(pinecone_svc, 'update_context_mappings', Mock(side_effect=failure))
     search = Mock()
     save = Mock()
     monkeypatch.setattr(pinecone_svc, 'search_similar', search)
     monkeypatch.setattr(s3, 'save_json', save)
     with pytest.raises(evidence.RetrievalUnavailable, match='mapping sync unavailable') as exc:
         evidence.collect(source['sid'], source['persona']['persona_id'])
-    assert isinstance(exc.value.__cause__, RuntimeError if implemented else NotImplementedError)
+    assert isinstance(exc.value.__cause__, RuntimeError if implemented else ConnectionError)
+    assert exc.value.__cause__ is failure
     search.assert_not_called()
     save.assert_not_called()
 

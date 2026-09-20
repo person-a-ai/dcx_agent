@@ -1,11 +1,16 @@
 from collections.abc import Iterable
 import hashlib
 import re
+import time
 
 from app.config import settings
+from app.services import known_baseline
 from app.services.voyage import get_embeddings
 
 DOCUMENT_NAMESPACE = ""  # Preserve searches against existing document vectors.
+_SCOPE_KEYS = ("cluster_id", "persona_id", "context_id")
+_MAPPING_VISIBILITY_ATTEMPTS = 10
+_MAPPING_VISIBILITY_DELAY = 0.2
 
 
 def update_context_mappings(sid: str, mappings: list[dict]) -> None:
@@ -16,7 +21,48 @@ def update_context_mappings(sid: str, mappings: list[dict]) -> None:
     metadata, and return only when all mappings are visible to scoped searches.
     Missing documents or unsuccessful updates must raise, never silently succeed.
     """
-    raise NotImplementedError('T4 document-context metadata updates are unavailable')
+    patches = {}
+    for mapping in mappings:
+        for key in ("doc_id", *_SCOPE_KEYS):
+            if not isinstance(mapping.get(key), str) or not mapping[key].strip():
+                raise ValueError(f"{key} is required")
+        doc_id = mapping["doc_id"]
+        fields = {key: mapping[key] for key in ("doc_id", *_SCOPE_KEYS)}
+        if doc_id in patches and patches[doc_id] != fields:
+            raise ValueError(f"Conflicting context mappings for {doc_id}")
+        patches[doc_id] = fields
+    if not patches:
+        return
+    update_doc_metadata_batch(sid, patches.items())
+    index = get_index(sid)
+    if index is None:
+        raise ValueError(f"Pinecone index not found for {sid}")
+    # Fetch alone does not prove visibility in Pinecone's search index. Probe
+    # each exact document + scope, avoiding top_k truncation of large scopes.
+    ids = list(patches)
+    vectors = {}
+    for i in range(0, len(ids), 100):
+        vectors.update(index.fetch(ids=ids[i:i + 100], namespace=DOCUMENT_NAMESPACE)["vectors"])
+    missing = set(ids) - set(vectors)
+    if missing:
+        raise ValueError(f"Document vectors missing after metadata update: {sorted(missing)}")
+    pending = set(ids)
+    for attempt in range(_MAPPING_VISIBILITY_ATTEMPTS):
+        for doc_id in sorted(pending):
+            fields = patches[doc_id]
+            result = index.query(
+                vector=vectors[doc_id]["values"], top_k=1, include_metadata=True,
+                namespace=DOCUMENT_NAMESPACE,
+                filter={key: {"$eq": value} for key, value in fields.items()},
+            )
+            if any(m.id == doc_id and all((m.metadata or {}).get(k) == v
+                                         for k, v in fields.items()) for m in result.matches):
+                pending.remove(doc_id)
+        if not pending:
+            return
+        if attempt + 1 < _MAPPING_VISIBILITY_ATTEMPTS:
+            time.sleep(_MAPPING_VISIBILITY_DELAY)
+    raise RuntimeError(f"Context mappings not visible to scoped searches: {sorted(pending)}")
 
 
 def index_name_for(sid: str) -> str:
@@ -90,24 +136,52 @@ def update_doc_metadata_batch(sid: str, updates: Iterable[tuple[str, dict]]) -> 
 def search_similar(
     sid: str, query: str, top_k: int = 10, *,
     cluster_id: str | None = None, persona_id: str | None = None,
-    context_id: str | None = None,
+    context_id: str | None = None, filters: dict[str, str] | None = None,
 ) -> list[dict]:
-    """Search documents; optional equality filters are ANDed by Pinecone."""
+    """Search documents with ANDed equality filters.
+
+    Nonempty ``filters`` opts into Lane B evidence retrieval: include document
+    values, load one baseline snapshot and propagate failures. Legacy keyword
+    scopes and unfiltered callers retain lightweight, best-effort retrieval.
+    """
+    scopes = {key: value for key, value in {
+        "cluster_id": cluster_id, "persona_id": persona_id,
+        "context_id": context_id,
+    }.items() if value is not None}
+    enriched = bool(filters)
+    if filters is not None:
+        for key, value in filters.items():
+            if key not in _SCOPE_KEYS:
+                raise ValueError(f"Unsupported scope filter: {key}")
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{key} must be a nonempty string")
+            if key in scopes and scopes[key] != value:
+                raise ValueError(f"Conflicting scope filter: {key}")
+            scopes[key] = value
     try:
         index = get_index(sid)
         if index is None:
+            if enriched:
+                raise ValueError(f"Pinecone index not found for {sid}")
             return []
+        baseline = known_baseline.load_known_baseline(sid) if enriched else None
         query_emb = get_embeddings([query])[0]
-        filters = {key: {"$eq": value} for key, value in {
-            "cluster_id": cluster_id, "persona_id": persona_id,
-            "context_id": context_id,
-        }.items() if value is not None}
-        kwargs = {"filter": filters} if filters else {}
+        kwargs = {"filter": {key: {"$eq": value} for key, value in scopes.items()}} if scopes else {}
+        if enriched:
+            kwargs["include_values"] = True
         results = index.query(
             vector=query_emb, top_k=top_k, include_metadata=True,
             namespace=DOCUMENT_NAMESPACE, **kwargs,
         )
-        return [{"score": m.score, **m.metadata} for m in results.matches]
+        hits = []
+        for match in results.matches:
+            hit = {"score": match.score, **match.metadata}
+            if baseline is not None:
+                hit["max_sim_to_known"] = known_baseline.similarity_to_known(match.values, baseline)
+            hits.append(hit)
+        return hits
     except Exception as e:
+        if enriched:
+            raise
         print(f"Search error: {e}")
         return []

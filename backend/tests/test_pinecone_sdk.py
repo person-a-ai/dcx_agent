@@ -45,7 +45,7 @@ def test_list_response_iterates_items_with_ids():
         }),
         ("Index", "describe_index_stats", (), {}),
         ("Index", "query", (), {
-            "vector": [1.0], "top_k": 10, "include_metadata": True,
+            "vector": [1.0], "top_k": 10, "include_metadata": True, "include_values": True,
             "namespace": "", "filter": {"cluster_id": {"$eq": "c1"}},
         }),
         ("Index", "delete", (), {"ids": ["old"], "namespace": "known_insights"}),
@@ -86,7 +86,7 @@ def test_real_sdk_rejects_non_ascii_vector_ids(identifier):
 @pytest.mark.parametrize("identifier", ["ki\x00bad", "한글"])
 def test_sdk_and_fake_reject_same_invalid_ids(identifier):
     from pinecone._internal.vector_factory import VectorFactory, PineconeValueError
-    from test_embedding_meta import FakeIndex
+    from tests.test_embedding_meta import FakeIndex
 
     vector = {"id": identifier, "values": [1.]}
     for build in (VectorFactory.build, lambda v: FakeIndex().upsert([v])):
@@ -97,7 +97,7 @@ def test_sdk_and_fake_reject_same_invalid_ids(identifier):
 @pytest.mark.parametrize("metadata", [None, {"nullable": None}, {"tags": ["a", "b"]}])
 def test_sdk_and_fake_accept_metadata(metadata):
     from pinecone._internal.vector_factory import VectorFactory
-    from test_embedding_meta import FakeIndex
+    from tests.test_embedding_meta import FakeIndex
 
     vector = {"id": "ki", "values": [1.], "metadata": metadata}
     VectorFactory.build(vector)
@@ -111,7 +111,7 @@ def test_sdk_and_fake_accept_metadata(metadata):
 ])
 def test_sdk_and_fake_reject_malformed_vectors(vector):
     from pinecone._internal.vector_factory import VectorFactory
-    from test_embedding_meta import FakeIndex
+    from tests.test_embedding_meta import FakeIndex
 
     with pytest.raises((ValueError, TypeError)) as sdk:
         VectorFactory.build(vector)
@@ -122,7 +122,7 @@ def test_sdk_and_fake_reject_malformed_vectors(vector):
 @pytest.mark.parametrize("kwargs", [{}, {"ids": ["ki"], "delete_all": True}])
 def test_sdk_and_fake_delete_selector_validation(kwargs):
     from pinecone._internal.validation import require_delete_selectors
-    from test_embedding_meta import FakeIndex
+    from tests.test_embedding_meta import FakeIndex
 
     with pytest.raises(ValueError) as sdk:
         require_delete_selectors(ids=kwargs.get("ids"), delete_all=kwargs.get("delete_all", False), filter=None)
@@ -132,7 +132,7 @@ def test_sdk_and_fake_delete_selector_validation(kwargs):
 
 def test_sdk_id_length_requires_additional_server_contract_check():
     from pinecone._internal.vector_factory import VectorFactory
-    from test_embedding_meta import FakeIndex
+    from tests.test_embedding_meta import FakeIndex
 
     # SDK 10.0.0 omits server length checks; do not claim SDK rejects these.
     for identifier in ("", "a" * 513):
@@ -145,13 +145,13 @@ def test_sdk_id_length_requires_additional_server_contract_check():
 @pytest.mark.parametrize('method', ['fetch', 'delete'])
 @pytest.mark.parametrize('ids', [[], [''], ['한글'], ['bad\x00id'], ['a' * 513], [None]])
 def test_fake_rejects_invalid_fetch_delete_ids(method, ids):
-    from test_embedding_meta import FakeIndex
+    from tests.test_embedding_meta import FakeIndex
     with pytest.raises((ValueError, TypeError)):
         getattr(FakeIndex(), method)(ids=ids)
 
 
 def test_fake_explicitly_rejects_sparse_input():
-    from test_embedding_meta import FakeIndex
+    from tests.test_embedding_meta import FakeIndex
     index = FakeIndex()
     with pytest.raises(ValueError, match='sparse'):
         index.upsert([{'id': 'a', 'values': [1.],
