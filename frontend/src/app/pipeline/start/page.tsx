@@ -72,7 +72,7 @@ export default function StartPage() {
       status?: string; warnings?: { code: string }[];
     };
     if (result.status !== "saved") {
-      alert("세션을 저장하지 못했습니다. 다시 시도해 주세요.");
+      alert("새 세션을 시작하지 못했습니다. 잠시 후 다시 시도해 주세요.");
       return;
     }
     if (result.warnings?.some((warning) =>
@@ -80,7 +80,7 @@ export default function StartPage() {
     )) {
       alert("세션은 저장됐지만 이 세션의 설정은 고정되지 않았습니다. 설정이 필요한 작업을 진행하려면 새 세션을 시작해 주세요.");
     } else if (result.warnings?.some((warning) => warning.code === "registry_snapshot_unavailable")) {
-      alert("세션은 저장됐지만 설정 고정 여부를 확인하지 못했습니다.");
+      alert("진행 내용은 저장됐지만 기존 세션의 설정 고정 여부를 확인하지 못했습니다.");
     }
     router.push("/pipeline/keywords");
   };

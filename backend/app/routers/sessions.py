@@ -4,7 +4,8 @@ import secrets
 from fastapi import APIRouter
 
 from app.services.s3 import save_json, load_json, list_prefixes, delete_object
-from app.services.registry import MissingSnapshot, start_session
+from app.services import s3
+from app.services.registry import start_session
 from app.jobs.manager import job_manager
 from app.models.schemas import SessionSaveRequest
 
@@ -80,16 +81,19 @@ def save_session(req: SessionSaveRequest):
     try:
         key = f"sessions/{req.sid}/session.json"
         data, warnings = _normalize_known_insights(req.data)
-        # Atomically create the first body before publishing its observed config.
-        # Configuration outages must not lose pipeline progress. A body saved
-        # without a pin must never acquire newer config after storage recovers.
-        try:
-            start_session(req.sid, initial_body=data)
-        except MissingSnapshot:
-            warnings.append({"code": "registry_snapshot_missing"})
-        except Exception:
-            logger.exception("Unable to initialize registry snapshot for session %s", req.sid)
-            warnings.append({"code": "registry_snapshot_unavailable"})
+        # Unknown body existence fails closed. Only new sessions depend on the
+        # live registry; pinning must finish before their first body write.
+        if s3.load_json_strict(key) is None:
+            start_session(req.sid)
+        else:
+            # Sidecar diagnostics are best-effort: never block ongoing progress
+            # or assign current settings to a legacy session.
+            try:
+                if s3.load_json_strict(f"sessions/{req.sid}/registry.json") is None:
+                    warnings.append({"code": "registry_snapshot_missing"})
+            except Exception:
+                logger.exception("Unable to read registry snapshot for session %s", req.sid)
+                warnings.append({"code": "registry_snapshot_unavailable"})
         save_json(key, data)
         return {"status": "saved", "warnings": warnings}
     except Exception as e:

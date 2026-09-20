@@ -1,7 +1,7 @@
 """Versioned configuration using the existing s3 storage abstraction.
 
-The save-session route passes its initial body to start_session. Its create-only
-body write arbitrates first-save ownership before publishing the captured snapshot.
+The save-session route pins a snapshot before writing any new session body.
+Create-only snapshot writes arbitrate concurrent starts across workers.
 T12b must consume for_session(sid). Existing sessions cannot be silently assigned today's config.
 Snapshots are separate session sidecars so ordinary session saves cannot replace
 configuration. No snapshot update/delete operation is exposed.
@@ -184,52 +184,24 @@ class Registry:
             s3.save_json_cas(_STATE_KEY, state, version)
             return deepcopy(collection)
 
-    def start_session(self, sid, initial_body=None):
-        """Idempotently pin a NEW session at its first session.json creation.
+    def start_session(self, sid):
+        """Pin before a new body can exist; never migrate or rebind a session.
 
-        Refuse legacy sessions. No first-use lazy pinning, migration or rebind.
-        Direct callers reserve an empty body. If publication fails after body
-        creation (including process death), leave it unpinned; never reread live
-        settings to repair it. An already-running owner may publish only the
-        configuration captured at request entry, before any absence checks.
+        A failed body save may leave a snapshot reservation. Retain that pin on
+        retry, including after deletion: the same SID never takes newer config.
         """
         key = _session_key(sid)
-        # Capture before storage checks or waiting for another local request.
-        # DELETE may remove the body while this request is delayed (ABA), but
-        # cannot erase this independent observation or replace it with edits
-        # made after another worker's body-only save.
-        capture_error = None
-        try:
-            state = deepcopy(self._state())
-        except Exception as exc:
-            # An existing pin remains usable during a live-registry outage.
-            # A new session must fail closed; never retry capture after checks.
-            capture_error = exc
         with _LOCK:
             existing = s3.load_json_strict(key)
             if existing is not None:
                 return _freeze(existing)
             if s3.list_objects_strict(f'sessions/{sid}/'):
                 raise MissingSnapshot('Session already exists without a readable snapshot; start a new session')
-            if capture_error is not None:
-                raise capture_error
+            state = self._state()
             snapshot = dict(sid=sid, created_at=datetime.now(timezone.utc).isoformat(),
                             prompt_set=state['prompts']['version'],
                             constants_version=state['constants']['version'],
                             constants=state['constants']['items'], prompts=state['prompts']['items'])
-            # While present, the body key arbitrates first-save ownership,
-            # including the route's body-only fallback on storage failure.
-            # Sidecar absence alone cannot arbitrate that race. Only the body
-            # create's winner may publish the config captured at request entry.
-            # A failed/ambiguous create is never retried with current config.
-            try:
-                s3.save_json_cas(f'sessions/{sid}/session.json',
-                                 {} if initial_body is None else initial_body, None)
-            except s3.StorageConflict:
-                winner = s3.load_json_strict(key)
-                if winner is None:
-                    raise MissingSnapshot('Session already started without a readable snapshot')
-                return _freeze(winner)
             try:
                 s3.save_json_cas(key, snapshot, None)
             except s3.StorageConflict:
