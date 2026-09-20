@@ -96,7 +96,8 @@ def test_edge_003_004_distances_bands_and_full_records_preserved(service, golden
         docs = cluster["documents"]
         distances = [np.linalg.norm(np.array(source[d["doc_id"]]["embedding"]) - cluster["centroid"]) for d in docs]
         p50, p90 = np.percentile(distances, [50, 90])
-        assert cluster["band_thresholds"] == pytest.approx({"p50": p50, "p90": p90})
+        assert cluster["band_thresholds"]["core"] == pytest.approx({"percentile": 50, "distance": p50})
+        assert cluster["band_thresholds"]["edge"] == pytest.approx({"percentile": 90, "distance": p90})
         assert sum(cluster["bands"].values()) == pytest.approx(1)
         assert cluster["bands"]["edge"] > 0
         for doc, distance in zip(docs, distances, strict=True):
@@ -186,7 +187,9 @@ def test_tied_distances_are_core_and_empty_vocabulary_is_valid(service, golden_c
     assert result["selected_k"] == 3
     for cluster in result["clusters"]:
         assert cluster["bands"] == {"core": 1.0, "fringe": 0.0, "edge": 0.0}
-        assert cluster["band_thresholds"] == {"p50": 0.0, "p90": 0.0}
+        assert cluster["band_thresholds"] == {
+            "core": {"percentile": 50, "distance": 0.0},
+            "edge": {"percentile": 90, "distance": 0.0}}
         assert cluster["c_tfidf"] == []
         assert cluster["dominant_constraint"] == "unknown"
         assert cluster["dominant_constraint_basis"]["count"] == 0

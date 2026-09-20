@@ -67,10 +67,44 @@ inputs. These are fragments: `text.item` repeats for each batch item and
 
 CAM outputs continue recording all three used constants. The opportunity endpoint
 uses the session's value, never a fallback from a missing artifact constant.
-Clustering retains the response field `band_thresholds.p90` for compatibility; its
-value now means the configured edge percentile (not necessarily literal P90).
+New clustering results use `band_thresholds.core = {percentile: 50, distance: ...}`
+and `band_thresholds.edge = {percentile: configured_value, distance: ...}`.
+This replaces the old `{p50, p90}` output contract: `p90` was misleading for any
+setting other than 90. Core uses distance <= core.distance; fringe uses
+core.distance < distance <= edge.distance; edge uses distance > edge.distance.
+Stored historical results are returned unchanged, so external consumers must
+support the old shape when reading history. No historical artifacts are rewritten.
+Repository-wide consumer review found no frontend or downstream service reading
+these keys; clustering tests, golden fixtures, their generator and schema docs
+are updated together.
 Existing validation still requires four documents and positive CAM overlap; the
 registry's broader ranges (k minimum 2 / overlap 0) are not reconciled in this task.
+
+## T12b-fix endpoint audit
+
+All consuming endpoints below reject each listed constant in both a top-level
+JSON body and query parameters with 422; regression tests cover every pair.
+
+| Endpoint | Consumed constants | Body / query rejection |
+|---|---|---|
+| POST /train | alpha | 422 / 422 |
+| POST /cluster | k_scan_range, edge_percentile | 422 / 422 |
+| POST /api/evidence/collect | alpha_known_penalty, beta_rarity_bonus, coverage_min | 422 / 422 |
+| POST /api/evidence/search | alpha_known_penalty, beta_rarity_bonus, coverage_min | 422 / 422 |
+| POST /api/cam/describe | lexical_overlap_min, speculation_max, satisfaction_min_n | 422 / 422 |
+| GET /api/cam/opportunities/{sid}/{persona_id} | satisfaction_min_n | 422 / 422 |
+| POST /api/concept/generate | lexical_overlap_min | 422 / 422 |
+
+Artifact/status reads do not recompute constants. Admin routes manage or expose
+configuration; they are not computation overrides. `combo_rarity_threshold`
+remains unused. Training additionally rejects derived `escalate_threshold`.
+
+`SessionConfig.values()` type redesign is deferred: its seven internal call sites
+contain 11 string arguments / nine distinct names, all presently correct and
+exercised by consumption tests. Introducing an enum or typed schema would add a
+second naming contract without a configured static checker enforcing callers.
+This does not structurally prevent future typos: an untested new name can still
+raise KeyError. Revisit when adding consumers or adopting static type checking.
 
 ## Constant representation and constraints
 
@@ -79,7 +113,15 @@ All 10 design constants retain their specified values and `provisional: true`.
 with min <= max. `coverage_min` is `{required: 4, total: 6}`; required is an integer
 1..6 and total is fixed at 6 (the domain has six experience dimensions). Consumers
 that need the existing fraction must divide required by total. `edge_percentile`
-is a number 0..100, so P90 is 90. Alpha is strictly between 0 and 1; the other
+is a number in (50, 100], so P90 remains 90 as specified in design §5.
+Its rank must exceed the fixed core median; otherwise core-first assignment
+silently masks the configured edge boundary. Distance ties can still produce
+identical thresholds and empty bands; P100 intentionally produces no edge docs.
+The current registry refreshes this range definition on read even for persisted
+metadata, without changing stored values, versions, audit/CAS behavior or pins.
+Previously accepted invalid values are not clamped or migrated: clustering fails
+explicitly with an edge_percentile job error and saves no result. An invalid
+existing pin requires a new session after the administrator corrects the value. Alpha is strictly between 0 and 1; the other
 fractional thresholds/weights are 0..1. `satisfaction_min_n` is a positive integer.
 These are structural validation bounds, not claims of empirically optimal values.
 

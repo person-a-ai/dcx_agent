@@ -61,7 +61,8 @@ def test_pipeline_contract(golden_load, session):
         assert c["silhouette"] == pytest.approx(float(silhouettes[idx].mean()), abs=1e-7)
         assert np.array(c["k_scan"]) == pytest.approx(np.array(scan), abs=1e-7)
         p50, p90 = np.percentile(distances, [50, 90])
-        assert c["band_thresholds"] == pytest.approx({"p50": p50, "p90": p90})
+        assert c["band_thresholds"]["core"] == pytest.approx({"percentile": 50, "distance": p50})
+        assert c["band_thresholds"]["edge"] == pytest.approx({"percentile": 90, "distance": p90})
         counts = Counter()
         for row, dist in zip(rows, distances):
             assert row["dist_centroid"] == pytest.approx(dist)

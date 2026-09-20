@@ -86,7 +86,8 @@ def build(session):
         weights = [[w, count / sum(words.values()) * float(np.log(1 + avg_length / total_words[w]))] for w, count in sorted(words.items())]
         clusters.append(dict(cluster_id=f"CL{i}", label=TOPICS[i][0], c_tfidf=weights,
             size=len(rows), authors=len({d["author_hash"] for d in rows} - {None}), centroid=center.tolist(),
-            silhouette=float(sil[idx].mean()), k_scan=scan, band_thresholds=dict(p50=float(p50), p90=float(p90)),
+            silhouette=float(sil[idx].mean()), k_scan=scan, band_thresholds=dict(core=dict(percentile=50, distance=float(p50)),
+                edge=dict(percentile=90, distance=float(p90))),
             bands={b: counts[b] / len(rows) for b in ("core", "fringe", "edge")}, documents=members,
             dominant_constraint=TOPICS[i][2]))
     write(folder, "clusters", dict(sid=sid, timestamp=TS, primary_method="embedding", clusters=clusters))

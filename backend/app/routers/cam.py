@@ -38,7 +38,7 @@ def get_cam(sid: str, persona_id: str):
         raise HTTPException(422, str(exc)) from exc
 
 
-@router.get('/opportunities/{sid}/{persona_id}')
+@router.get('/opportunities/{sid}/{persona_id}', dependencies=[Depends(reject_overrides('satisfaction_min_n'))])
 def get_opportunities(sid: str, persona_id: str):
     source = get_cam(sid, persona_id)
     try:

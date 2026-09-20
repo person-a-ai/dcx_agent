@@ -25,6 +25,8 @@ from app.services import s3
 
 _STATE_KEY = 'admin/registry.json'
 _LOCK = RLock()
+# Edge rank must exceed the fixed core median; P90 remains the design default.
+EDGE_PERCENTILE_RANGE = {'min': 50, 'max': 100, 'exclusive_min': True}
 _PROVISIONAL_MEANING = '잠정은 기본값이 아니라 실측으로 정해질 값이라는 뜻입니다.'
 
 
@@ -44,7 +46,7 @@ def _defaults():
                            {'min': 0, 'max': 1, 'exclusive_min': True, 'exclusive_max': True}),
         'k_scan_range': _constant({'min': 3, 'max': 14}, '07', '실루엣 k 탐색 범위 (양 끝 포함)',
                                   'integer_range', {'min': 2, 'max': None, 'constraint': 'min <= max'}),
-        'edge_percentile': _constant(90, '07', 'Edge 밴드 경계 백분위 (P90 = 90)', 'number', {'min': 0, 'max': 100}),
+        'edge_percentile': _constant(90, '07', 'Edge 밴드 경계 백분위 (P90 = 90)', 'number', dict(EDGE_PERCENTILE_RANGE)),
         'combo_rarity_threshold': _constant(.60, '07', '희소 조합 판정 하한', 'number', unit),
         'alpha_known_penalty': _constant(.50, '09', '아는 이야기 감점 계수', 'number', unit),
         'beta_rarity_bonus': _constant(.30, '09', '희소 조합 가점 계수', 'number', unit),
@@ -76,6 +78,14 @@ def _number(value, bounds, integer=False):
         raise ValueError('Value below valid range')
     if hi is not None and (value > hi or (bounds.get('exclusive_max') and value == hi)):
         raise ValueError('Value above valid range')
+
+
+def validate_edge_percentile(value):
+    """Also guard historical pins and direct service calls; never clamp a value."""
+    try:
+        _number(value, EDGE_PERCENTILE_RANGE)
+    except ValueError as exc:
+        raise ValueError("edge_percentile must be greater than 50 and at most 100") from exc
 
 
 def _validate_constant(item, value):
@@ -135,6 +145,9 @@ class Registry:
         for item in state['constants']['items'].values():
             if item.get('provisional'):
                 item['provisional_meaning'] = _PROVISIONAL_MEANING
+        # Definition-only refresh for stored registries. Values, versions, pins
+        # and the write/audit/CAS protocol remain unchanged.
+        state['constants']['items']['edge_percentile']['range'] = dict(EDGE_PERCENTILE_RANGE)
         return state, version
 
     def _state(self):

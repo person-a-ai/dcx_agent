@@ -16,6 +16,7 @@ from sklearn.metrics import adjusted_rand_score, silhouette_samples, silhouette_
 
 from app.jobs.manager import job_manager
 from app.services import s3
+from app.services.registry import validate_edge_percentile
 
 
 def _latest_key(directory: str, stem: str, suffix: str) -> str | None:
@@ -117,6 +118,7 @@ def _dominant_constraint(records: list[dict]) -> tuple[str, dict]:
 
 
 def _build_result(records: list[dict], sid: str, config: dict, *, k_scan_range, edge_percentile) -> dict:
+    validate_edge_percentile(edge_percentile)
     matrix = _validate(records)
     scan = range(k_scan_range["min"], k_scan_range["max"] + 1)
     requested = config.get("num_clusters", 0)
@@ -159,9 +161,9 @@ def _build_result(records: list[dict], sid: str, config: dict, *, k_scan_range, 
     for number, (positions, group, keywords) in enumerate(zip(indices, groups, terms)):
         centroid = matrix[positions].mean(axis=0)
         distances = np.linalg.norm(matrix[positions] - centroid, axis=1)
-        p50, p90 = np.percentile(distances, [50, edge_percentile], method="linear")
+        core_distance, edge_distance = np.percentile(distances, [50, edge_percentile], method="linear")
         documents = [{**record, "cluster_id": f"CL{number}", "dist_centroid": float(distance),
-                      "band": "core" if distance <= p50 else "fringe" if distance <= p90 else "edge"}
+                      "band": "core" if distance <= core_distance else "fringe" if distance <= edge_distance else "edge"}
                      for record, distance in zip(group, distances)]
         band_counts = Counter(d["band"] for d in documents)
         constraint, basis = _dominant_constraint(group)
@@ -171,7 +173,9 @@ def _build_result(records: list[dict], sid: str, config: dict, *, k_scan_range, 
             "authors": len({r["author_hash"] for r in group if r.get("author_hash")}),
             "centroid": centroid.tolist(), "silhouette": float(silhouettes[positions].mean()),
             "k_scan": curve, "bands": {band: band_counts[band] / len(group) for band in ("core", "fringe", "edge")},
-            "band_thresholds": {"p50": float(p50), "p90": float(p90)},
+            "band_thresholds": {
+                "core": {"percentile": 50, "distance": float(core_distance)},
+                "edge": {"percentile": edge_percentile, "distance": float(edge_distance)}},
             "documents": documents, "dominant_constraint": constraint, "dominant_constraint_basis": basis,
         })
     job_manager.update("cluster", sid, phase="ward_comparison", progress=80)

@@ -68,7 +68,7 @@ alpha→임계 추정 알고리즘을 구현하거나 검증하지 않는다. �
 | silhouette | number | 군집 멤버의 Euclidean silhouette 평균 [-1,1] |
 | k_scan | [int, number][] | k=3..14 각각의 전체 데이터 평균 silhouette. 모든 군집에 동일 |
 | bands | {core: number, fringe: number, edge: number} | 밴드 비율, 합 1 |
-| band_thresholds | {p50: number, p90: number} | 군집 내 거리의 선형 보간 백분위수 |
+| band_thresholds | {core: {percentile, distance}, edge: {percentile, distance}} | 군집 내 거리의 선형 보간 백분위수 |
 | documents | {doc_id: string, dist_centroid: number, band: string}[] | 원문 순서 멤버십, Euclidean 거리, core/fringe/edge |
 
 거리 ≤ P50은 core, P50 < 거리 ≤ P90은 fringe, P90 초과는 edge.

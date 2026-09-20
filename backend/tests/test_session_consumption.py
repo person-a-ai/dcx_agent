@@ -63,6 +63,9 @@ def test_prompt_pin_and_activation_lint():
     ('/api/evidence/collect', {'sid': 'old', 'persona_id': 'p'}, 'alpha_known_penalty'),
     ('/api/evidence/collect', {'sid': 'old', 'persona_id': 'p'}, 'beta_rarity_bonus'),
     ('/api/evidence/collect', {'sid': 'old', 'persona_id': 'p'}, 'coverage_min'),
+    ('/api/evidence/search', {'sid': 'old', 'query': 'q', 'filters': {'cluster_id': 'c', 'persona_id': 'p', 'context_id': 'x'}}, 'alpha_known_penalty'),
+    ('/api/evidence/search', {'sid': 'old', 'query': 'q', 'filters': {'cluster_id': 'c', 'persona_id': 'p', 'context_id': 'x'}}, 'beta_rarity_bonus'),
+    ('/api/evidence/search', {'sid': 'old', 'query': 'q', 'filters': {'cluster_id': 'c', 'persona_id': 'p', 'context_id': 'x'}}, 'coverage_min'),
     ('/api/cam/describe', {'sid': 'old', 'persona_id': 'p'}, 'lexical_overlap_min'),
     ('/api/cam/describe', {'sid': 'old', 'persona_id': 'p'}, 'speculation_max'),
     ('/api/cam/describe', {'sid': 'old', 'persona_id': 'p'}, 'satisfaction_min_n'),
@@ -154,14 +157,16 @@ def test_clustering_uses_pinned_scan_and_edge(monkeypatch, golden_classified):
     old = session_config('old')
     records = golden_classified()['records']
     first = clustering._build_result(records, 'old', {}, **old.clustering)
-    registry.registry.edit('constants', {'k_scan_range': {'min': 3, 'max': 3}, 'edge_percentile': 50})
+    registry.registry.edit('constants', {'k_scan_range': {'min': 3, 'max': 3}, 'edge_percentile': 60})
     registry.start_session('new')
     again = clustering._build_result(records, 'old', {}, **session_config('old').clustering)
     new = clustering._build_result(records, 'new', {}, **session_config('new').clustering)
     assert first['clusters'] == again['clusters']
     assert len(first['k_scan']) > 1 and len(new['k_scan']) == 1
-    assert all(c['band_thresholds']['p90'] == c['band_thresholds']['p50'] for c in new['clusters'])
-    assert any(c['band_thresholds']['p90'] > c['band_thresholds']['p50'] for c in first['clusters'])
+    assert all(c['band_thresholds']['edge']['percentile'] == 60 for c in new['clusters'])
+    assert all(c['band_thresholds']['edge']['percentile'] == 90 for c in first['clusters'])
+    assert any(a['band_thresholds']['edge']['distance'] > b['band_thresholds']['edge']['distance']
+               for a, b in zip(first['clusters'], new['clusters']))
 
 
 @pytest.mark.parametrize('path,body', [('/train', {'sid': 'legacy'}),

@@ -197,26 +197,92 @@ def _imports(tree, module, is_package):
                     yield target
 
 
+def _unsupported(detail):
+    raise AssertionError(
+        f'배포 해석 미지원: {detail}; 해당 설정을 제거하거나 실행 경로 분석을 확장하고 회귀 검증하라')
+
+
 def _gunicorn_app(tokens):
-    # Parse the deployment options we support, including --name=value, short
-    # forms and flags. Unknown options fail closed instead of guessing which
-    # following token is a value. Gunicorn is not installed in the test venv.
-    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    # Contract: every accepted execution-affecting option must be modeled.
+    # Config files are executable Python entrypoints, and chdir/pythonpath/env
+    # alter resolution. We reject them rather than accepting untraversed roots.
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            _unsupported(f'Gunicorn CLI: {message}')
+
+    parser = Parser(add_help=False, allow_abbrev=False)
     for flags in [('-w', '--workers'), ('-k', '--worker-class'), ('-b', '--bind'),
                   ('-t', '--timeout'), ('--graceful-timeout',),
-                  ('--access-logfile',), ('--error-logfile',), ('--pythonpath',),
-                  ('--chdir',), ('-c', '--config'), ('--threads',),
+                  ('--access-logfile',), ('--error-logfile',), ('--threads',),
                   ('--log-level',), ('--worker-tmp-dir',), ('--keep-alive',),
                   ('--max-requests',), ('--max-requests-jitter',),
-                  ('-e', '--env'), ('-n', '--name'), ('-p', '--pid')]:
+                  ('-n', '--name'), ('-p', '--pid')]:
         parser.add_argument(*flags)
-    for flag in ('--preload', '--reload', '--capture-output', '--daemon'):
-        parser.add_argument(flag, action='store_true')
+    parser.add_argument('--preload', action='store_true')
     parser.add_argument('application')
-    try:
-        return parser.parse_args(tokens).application
-    except SystemExit:
-        return None
+    args = parser.parse_args(tokens)
+    if args.worker_class not in (None, 'uvicorn.workers.UvicornWorker'):
+        _unsupported(f'worker-class={args.worker_class} (추가 Python 진입점)')
+    return args.application
+
+
+def _deployment_entrypoints(root):
+    service = (root / 'scripts/systemd/dcx-backend.service').read_text(encoding='utf-8')
+    # Explicit supported systemd subset. Do not silently ignore directives:
+    # Exec*, environment/path changes, includes and future directives fail closed.
+    # Existing absolute deployment paths are a pinned installation contract.
+    pinned = {
+        'Type': 'simple', 'User': 'ubuntu', 'Group': 'ubuntu',
+        'WorkingDirectory': '/home/ubuntu/dcx_agent/backend',
+        'Environment': '"PATH=/home/ubuntu/dcx_agent/backend/venv/bin:/usr/bin"',
+        'EnvironmentFile': '/home/ubuntu/dcx_agent/.env',
+        'Restart': 'always', 'RestartSec': '3',
+        'StandardOutput': 'journal', 'StandardError': 'journal',
+        'SyslogIdentifier': 'dcx-backend',
+    }
+    passive = {'Unit': {'Description', 'After'}, 'Install': {'WantedBy'}}
+    section, starts, seen = 'Service', [], set()
+    for raw in service.replace('\\\n', ' ').splitlines():
+        line = raw.strip()
+        if not line or line.startswith(('#', ';')):
+            continue
+        if line.startswith('[') and line.endswith(']'):
+            section = line[1:-1]
+            if section not in {'Unit', 'Service', 'Install'}:
+                _unsupported(f'systemd section {section}')
+            continue
+        key, separator, value = line.partition('=')
+        key, value = key.strip(), value.strip()
+        if not separator:
+            _unsupported(f'systemd 구문: {line}')
+        if (section, key) in seen:
+            _unsupported(f'systemd 중복 지시어 {key}')
+        seen.add((section, key))
+        if key == 'ExecStart' and section == 'Service':
+            try:
+                starts.append(shlex.split(value))
+            except ValueError as exc:
+                _unsupported(f'ExecStart 구문: {exc}')
+        elif key in passive.get(section, set()):
+            continue
+        elif section != 'Service' or key not in pinned or value != pinned[key]:
+            _unsupported(f'systemd {section}.{key}={value}')
+    if len(starts) != 1 or not starts[0]:
+        _unsupported('단일 ExecStart 필요')
+    command = starts[0]
+    if command[0] not in {'gunicorn', '/home/ubuntu/dcx_agent/backend/venv/bin/gunicorn'}:
+        _unsupported(f'ExecStart 실행 파일 {command[0]}')
+    application = _gunicorn_app(command[1:])
+    assert application == 'app.main:app', f'운영 진입점 변경: {application}; {_RECONNECT}'
+    # Gunicorn implicitly executes this config even without -c. No config Python
+    # entrypoint is supported; rejecting it keeps the complete accepted entrypoint
+    # set explicit. Future support must add ALL executed files as traversal seeds.
+    for base in (root, root / 'backend'):
+        if (base / 'gunicorn.conf.py').exists():
+            _unsupported(f'자동 실행 설정 파일 {base / "gunicorn.conf.py"}')
+    # The pinned external EnvironmentFile and installed worker are trusted deploy
+    # inputs, not locally verifiable Python sources (see report limitations).
+    return ['app.main']
 
 
 def _assert_local_import_collected(root, sources, candidate):
@@ -231,16 +297,11 @@ def _assert_local_import_collected(root, sources, candidate):
 
 
 def _assert_legacy_isolated(root, sources):
-    service = (root / 'scripts/systemd/dcx-backend.service').read_text(encoding='utf-8')
-    logical_lines = service.replace('\\\n', ' ').splitlines()
-    starts = [shlex.split(line.strip().split('=', 1)[1])
-              for line in logical_lines if line.strip().startswith('ExecStart=')]
-    assert (len(starts) == 1 and len(starts[0]) > 1
-            and Path(starts[0][0]).name == 'gunicorn'
-            and _gunicorn_app(starts[0][1:]) == 'app.main:app'), f'운영 진입점 변경: {starts}; {_RECONNECT}'
+    entrypoints = _deployment_entrypoints(root)
     modules = {name: path for path in sources for name in _module_names(path)}
-    assert 'app.main' in modules, f'app.main을 찾을 수 없음; {_RECONNECT}'
-    pending = [('app.main', ['app.main'])]
+    for entrypoint in entrypoints:
+        assert entrypoint in modules, f'{entrypoint}을 찾을 수 없음; {_RECONNECT}'
+    pending = [(entrypoint, [entrypoint]) for entrypoint in entrypoints]
     seen = set()
     while pending:
         module, chain = pending.pop()
@@ -346,7 +407,7 @@ def test_root_package_reconnection(guard_repo, pythonpath):
     if pythonpath:
         write('scripts/systemd/dcx-backend.service',
               'ExecStart=gunicorn app.main:app --pythonpath /home/ubuntu/dcx_agent\n')
-    with pytest.raises(AssertionError, match='레거시 도달 경로:.*review_bridge.*workflow'):
+    with pytest.raises(AssertionError, match='배포 해석 미지원:.*--pythonpath' if pythonpath else '레거시 도달 경로:.*review_bridge.*workflow'):
         _assert_legacy_isolated(root, _production_sources(root))
 
 
@@ -423,7 +484,6 @@ def test_namespace_package_reconnection(guard_repo):
 @pytest.mark.parametrize('command', [
     'gunicorn --workers=2 --preload app.main:app',
     'gunicorn -w2 app.main:app --bind 127.0.0.1:8000',
-    'gunicorn --pythonpath /home/ubuntu/dcx_agent --workers 2 app.main:app',
     'gunicorn \\\n --workers 2 \\\n app.main:app',
 ])
 def test_gunicorn_supported_syntax(guard_repo, command):
@@ -442,5 +502,82 @@ def test_gunicorn_supported_syntax(guard_repo, command):
 def test_gunicorn_invalid_or_changed_entrypoint(guard_repo, command):
     root, write = guard_repo
     write('scripts/systemd/dcx-backend.service', 'ExecStart=' + command + '\n')
-    with pytest.raises(AssertionError, match='운영 진입점 변경:'):
+    with pytest.raises(AssertionError, match='운영 진입점 변경:|배포 해석 미지원:'):
+        _assert_legacy_isolated(root, _production_sources(root))
+
+
+@pytest.mark.parametrize('case', [
+    'EXECSTARTPRE_EXCLUDED_WRITER', 'CONFIG_EXCLUDED_WRITER',
+    'CONFIG_STATIC_LEGACY', 'PYTHONPATH_NAMESPACE_LEGACY',
+    'CHDIR_SHADOW_APP', 'ENV_PYTHONPATH',
+])
+def test_round_three_execution_paths(guard_repo, monkeypatch, case):
+    root, write = guard_repo
+    command = 'gunicorn app.main:app'
+    extra = ''
+    writer = 's3.save_json("sessions/x/session.json", {})'
+    if case == 'EXECSTARTPRE_EXCLUDED_WRITER':
+        write('backend/tests/maintenance.py', writer)
+        extra = 'ExecStartPre=/usr/bin/python backend/tests/maintenance.py\n'
+    elif case.startswith('CONFIG_'):
+        path = 'backend/tests/deploy.py' if case == 'CONFIG_EXCLUDED_WRITER' else 'deploy.py'
+        write(path, writer if case == 'CONFIG_EXCLUDED_WRITER' else 'import workflow')
+        command += ' -c ' + path
+    elif case in {'PYTHONPATH_NAMESPACE_LEGACY', 'ENV_PYTHONPATH'}:
+        write('backend/app/main.py', 'from bridge import link')
+        write('resources/lib/bridge/link.py', 'import workflow')
+        if case == 'ENV_PYTHONPATH':
+            extra = 'Environment="PYTHONPATH=' + str(root / 'resources/lib') + '"\n'
+        else:
+            command += ' --pythonpath ' + str(root / 'resources/lib')
+    else:
+        write('resources/shadow/app/main.py', 'import workflow')
+        command += ' --chdir ' + str(root / 'resources/shadow')
+    write('scripts/systemd/dcx-backend.service', extra + 'ExecStart=' + command + '\n')
+    monkeypatch.setitem(globals(), '_REPO', root)
+    with pytest.raises(AssertionError, match='배포 해석 미지원:') as rejection:
+        test_no_direct_session_body_writes()
+    assert _RECONNECT not in str(rejection.value)
+
+
+@pytest.mark.parametrize('directive', [
+    'ExecStartPost=/usr/bin/python maintenance.py',
+    'ExecStop=/usr/bin/python maintenance.py',
+    'ExecCondition=/usr/bin/python maintenance.py',
+    'ExecReload=/usr/bin/python maintenance.py',
+    'ExecStart=gunicorn app.main:app',
+    'Environment="GUNICORN_CMD_ARGS=-c deploy.py"',
+    'EnvironmentFile=/tmp/other.env',
+    'WorkingDirectory=/tmp/shadow',
+    'RootDirectory=/tmp/shadow',
+    'PassEnvironment=PYTHONPATH',
+])
+def test_service_unsupported_execution_directives(guard_repo, directive):
+    root, write = guard_repo
+    write('scripts/systemd/dcx-backend.service',
+          '[Service]\nExecStart=gunicorn app.main:app\n' + directive + '\n')
+    with pytest.raises(AssertionError, match='배포 해석 미지원:') as rejection:
+        _assert_legacy_isolated(root, _production_sources(root))
+    assert _RECONNECT not in str(rejection.value)
+
+
+@pytest.mark.parametrize('option', [
+    '--config=deploy.py', '-cdeploy.py', '--pythonpath=resources/lib',
+    '--chdir=resources', '--env PYTHONPATH=resources/lib',
+    '-ePYTHONPATH=resources/lib', '--worker-class custom.Worker',
+    '--unknown-option', '--reload',
+])
+def test_unmodeled_gunicorn_options_fail_closed(guard_repo, option):
+    root, write = guard_repo
+    write('scripts/systemd/dcx-backend.service', 'ExecStart=gunicorn app.main:app ' + option)
+    with pytest.raises(AssertionError, match='배포 해석 미지원:') as rejection:
+        _assert_legacy_isolated(root, _production_sources(root))
+    assert _RECONNECT not in str(rejection.value)
+
+
+@pytest.mark.parametrize('path', ['gunicorn.conf.py', 'backend/gunicorn.conf.py'])
+def test_implicit_config_is_rejected(guard_repo, path):
+    root, write = guard_repo
+    write(path, 'import workflow')
+    with pytest.raises(AssertionError, match='자동 실행 설정 파일'):
         _assert_legacy_isolated(root, _production_sources(root))
