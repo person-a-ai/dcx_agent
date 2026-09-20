@@ -90,7 +90,7 @@ def test_filters_search_scores_each_document_with_one_baseline(wired, monkeypatc
     assert [h['max_sim_to_known'] for h in hits] == pytest.approx([1., .6])
     assert loads == ['s']
     assert wired.queries[-1]['include_values'] is True
-    assert all('combo_rarity' not in h for h in hits)
+    assert [h['combo_rarity'] for h in hits] == [1., 1.]
 
 
 def test_empty_context_mappings_needs_no_index(monkeypatch):
@@ -138,9 +138,10 @@ def test_unfiltered_and_legacy_keyword_search_stay_light(wired, monkeypatch):
     def unexpected(*args):
         pytest.fail('legacy retrieval must not load baseline')
     monkeypatch.setattr(known_baseline, 'load_known_baseline', unexpected)
-    assert len(pinecone_svc.search_similar('s', 'query', top_k=5)) == 3
-    assert len(pinecone_svc.search_similar('s', 'query', filters={})) == 3
-    assert len(pinecone_svc.search_similar('s', 'query', **SCOPE)) == 1
+    for kwargs, count in [({'top_k': 5}, 3), ({'filters': {}}, 3), (SCOPE, 1)]:
+        hits = pinecone_svc.search_similar('s', 'query', **kwargs)
+        assert len(hits) == count
+        assert all('combo_rarity' not in hit for hit in hits)
     assert not any(q['include_values'] for q in wired.queries)
 
 
@@ -169,16 +170,21 @@ def test_missing_index_rejected_for_evidence(monkeypatch):
     assert pinecone_svc.search_similar('s', 'query') == []
 
 
-def test_combo_rarity_remains_an_explicit_blocker(wired):
-    with pytest.raises(KeyError, match='combo_rarity'):
-        evidence.build_package(sid='s',
-            persona=dict(persona_id='P0', cluster_id='CL0', doc_ids=['d1', 'd2']),
-            cluster=dict(cluster_id='CL0', documents=[
-                dict(doc_id='d1', dist_centroid=0., band='core'),
-                dict(doc_id='d2', dist_centroid=.3, band='edge')]),
-            records=[dict(doc_id='d1', text='centroid'), dict(doc_id='d2', text='second')],
-            actions=[dict(action_id='A0', context_id='C0', sentence='query')],
-            known_insights=[dict(id='ki1', text='known')])
+def test_combo_rarity_allows_evidence_package(wired):
+    wired.update('d2', {'dims': list(evidence.DIMENSIONS)})
+    package = evidence.build_package(sid='s',
+        persona=dict(persona_id='P0', cluster_id='CL0', doc_ids=['d1', 'd2']),
+        cluster=dict(cluster_id='CL0', documents=[
+            dict(doc_id='d1', dist_centroid=0., band='core'),
+            dict(doc_id='d2', dist_centroid=.3, band='edge')]),
+        records=[dict(doc_id='d1', text='centroid'), dict(doc_id='d2', text='second')],
+        actions=[dict(action_id='A0', context_id='C0', sentence='query')],
+        known_insights=[dict(id='ki1', text='known')])
+
+    row, = package['evidence']
+    assert row['doc_id'] == 'd2'
+    assert row['combo_rarity'] == row['rarity'] == 0.0
+    assert row['quality'] == pytest.approx(row['relevance'] * (1 - .5 * .6))
 
 
 def test_all_mappings_visible_in_distinct_scopes(wired):
@@ -206,3 +212,40 @@ def test_search_backend_failure_propagates_for_evidence(wired, monkeypatch):
         evidence.scoped_search('s', 'query', SCOPE)
     assert str(exc.value.__cause__) == 'query unavailable'
     assert pinecone_svc.search_similar('s', 'query') == []
+
+
+@pytest.mark.parametrize('metadata,expected', [
+    ([{'kw': 'Alpha beta'}, {'kw': 'alpha beta'}], [0., 0.]),
+    ([{'kw': 'Alpha beta'}, {'kw': 'gamma delta'}], [1., 1.]),
+    ([{'kw': 'alpha beta'}, {'kw': 'alpha'}, {'kw': 'gamma'}], [.75, .75, 1.]),
+    ([{'kw': 'alpha'}], [0.]),
+    ([{}, {}], [0., 0.]),
+    ([{'kw': None, 'title': '', 'desc': 'a ! 가'}, {'kw': 'alpha'}], [0., 1.]),
+    ([{'kw': 'ALPHA,beta', 'title': '한국어_test', 'desc': 'gamma! a 가'},
+      {'kw': ['alpha', 'BETA'], 'title': '한국어 test gamma'}], [0., 0.]),
+    ([{'body': 'ignored words'}, {'body': 'other words'}], [0., 0.]),
+    ([], []),
+])
+def test_provisional_combo_rarity_formula(metadata, expected):
+    before = deepcopy(metadata)
+    actual = pinecone_svc.provisional_combo_rarities(metadata)
+    assert actual == pytest.approx(expected)
+    assert all(0. <= value <= 1. for value in actual)
+    assert pinecone_svc.provisional_combo_rarities(metadata) == actual
+    assert metadata == before
+
+
+@pytest.mark.parametrize('metadata,expected', [
+    ({'desc': 'first'}, [0., 0.]),
+    ({'desc': 'unrelated'}, [1., 1.]),
+    ({'desc': '', 'kw': None}, [1., 0.]),
+])
+def test_scoped_combo_rarity_uses_returned_hits(wired, metadata, expected):
+    wired.update('d1', SCOPE)
+    wired.update('d2', metadata)
+    hits = pinecone_svc.search_similar('s', 'query', filters=SCOPE)
+    assert [h['doc_id'] for h in hits] == ['d1', 'd2']
+    assert [h['combo_rarity'] for h in hits] == expected
+    assert pinecone_svc.search_similar('s', 'query', filters=SCOPE) == hits
+    singleton = pinecone_svc.search_similar('s', 'query', top_k=1, filters=SCOPE)
+    assert singleton[0]['combo_rarity'] == 0.

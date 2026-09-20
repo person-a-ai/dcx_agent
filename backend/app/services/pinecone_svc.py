@@ -133,6 +133,37 @@ def update_doc_metadata_batch(sid: str, updates: Iterable[tuple[str, dict]]) -> 
         raise ValueError(f"Document vectors missing after metadata update: {sorted(missing)}")
 
 
+def provisional_combo_rarities(hits: list[dict]) -> list[float]:
+    """잠정: uncalibrated lexical rarity; requires empirical review before adoption.
+
+    For each nonempty kw/title/desc token set, return 1 minus its mean
+    Jaccard similarity to all other hits in this search result, clipped to
+    [0, 1]. Singletons and empty token sets receive no bonus (0.0).
+    """
+    vocabularies = []
+    for hit in hits:
+        tokens = set()
+        for key in ("kw", "title", "desc"):
+            value = hit.get(key)
+            parts = value if isinstance(value, list) else [value]
+            for part in parts:
+                if isinstance(part, str):
+                    tokens.update(token for token in re.findall(r"[^\W_]+", part.lower())
+                                  if len(token) > 1)
+        vocabularies.append(tokens)
+    rarities = []
+    for i, tokens in enumerate(vocabularies):
+        if len(hits) < 2 or not tokens:
+            rarities.append(0.0)
+            continue
+        mean_similarity = sum(
+            len(tokens & other) / len(tokens | other)
+            for j, other in enumerate(vocabularies) if i != j
+        ) / (len(hits) - 1)
+        rarities.append(max(0.0, min(1.0, 1.0 - mean_similarity)))
+    return rarities
+
+
 def search_similar(
     sid: str, query: str, top_k: int = 10, *,
     cluster_id: str | None = None, persona_id: str | None = None,
@@ -179,6 +210,10 @@ def search_similar(
             if baseline is not None:
                 hit["max_sim_to_known"] = known_baseline.similarity_to_known(match.values, baseline)
             hits.append(hit)
+        if enriched:
+            # 잠정: no empirical basis yet; replace this isolated heuristic after review.
+            for hit, rarity in zip(hits, provisional_combo_rarities(hits)):
+                hit["combo_rarity"] = rarity
         return hits
     except Exception as e:
         if enriched:
