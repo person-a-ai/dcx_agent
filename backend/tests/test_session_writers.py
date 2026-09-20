@@ -116,10 +116,9 @@ _MUTATIONS = {
 
 
 def _production_sources(root):
-    # Only this test tree is exempt: legacy-session fixtures and deliberate race
-    # injection require raw writes. Do not exclude arbitrary directories named
-    # "tests" elsewhere; new backend/script/root Python sources must be checked.
-    excluded = {Path('backend/tests')}
+    # Only pytest test modules/conftest in backend/tests may inject raw writes.
+    # Helpers, maintenance modules and package initializers remain production
+    # candidates even when no modeled deployment entrypoint imports them.
     # Explicit infrastructure/cache names only; do not skip arbitrary hidden
     # directories, tests, docs, resources, frontend, or new root packages.
     excluded_names = {'venv', '.venv', 'node_modules', '__pycache__', '.tmp',
@@ -127,9 +126,14 @@ def _production_sources(root):
     paths = []
     for directory, dirs, files in os.walk(root):
         relative = Path(directory).relative_to(root)
-        dirs[:] = [d for d in dirs if d not in excluded_names
-                   and relative / d not in excluded]
-        paths.extend(Path(directory) / f for f in files if f.endswith('.py'))
+        dirs[:] = [d for d in dirs if d not in excluded_names]
+        for name in files:
+            if not name.endswith('.py'):
+                continue
+            if (relative.is_relative_to('backend/tests')
+                    and (name.startswith('test_') or name == 'conftest.py')):
+                continue
+            paths.append(Path(directory) / name)
     return {p.relative_to(root): ast.parse(p.read_text(encoding='utf-8'), filename=str(p))
             for p in sorted(paths)}
 
@@ -202,7 +206,7 @@ def _unsupported(detail):
         f'배포 해석 미지원: {detail}; 해당 설정을 제거하거나 실행 경로 분석을 확장하고 회귀 검증하라')
 
 
-def _gunicorn_app(tokens):
+def _gunicorn_app(tokens, root):
     # Contract: every accepted execution-affecting option must be modeled.
     # Config files are executable Python entrypoints, and chdir/pythonpath/env
     # alter resolution. We reject them rather than accepting untraversed roots.
@@ -223,24 +227,36 @@ def _gunicorn_app(tokens):
     args = parser.parse_args(tokens)
     if args.worker_class not in (None, 'uvicorn.workers.UvicornWorker'):
         _unsupported(f'worker-class={args.worker_class} (추가 Python 진입점)')
+    # Trust the installed worker only if neither indexed import root can mask
+    # its top-level package. Reject directories too (including namespace portions)
+    # without trying to emulate import precedence or adding traversal seeds.
+    worker_package = 'uvicorn' if args.worker_class else 'gunicorn'
+    for base in (root, root / 'backend'):
+        for path in (base / f'{worker_package}.py', base / worker_package):
+            if path.exists():
+                _unsupported(f'로컬 worker 모듈 가리기: {path.relative_to(root)}')
     return args.application
 
 
 def _deployment_entrypoints(root):
     service = (root / 'scripts/systemd/dcx-backend.service').read_text(encoding='utf-8')
-    # Explicit supported systemd subset. Do not silently ignore directives:
-    # Exec*, environment/path changes, includes and future directives fail closed.
-    # Existing absolute deployment paths are a pinned installation contract.
+    # Classify by execution semantics, not the current operational values.
+    # Unmodeled execution/path changes and unknown directives fail closed.
     pinned = {
         'Type': 'simple', 'User': 'ubuntu', 'Group': 'ubuntu',
         'WorkingDirectory': '/home/ubuntu/dcx_agent/backend',
-        'Environment': '"PATH=/home/ubuntu/dcx_agent/backend/venv/bin:/usr/bin"',
         'EnvironmentFile': '/home/ubuntu/dcx_agent/.env',
-        'Restart': 'always', 'RestartSec': '3',
-        'StandardOutput': 'journal', 'StandardError': 'journal',
-        'SyslogIdentifier': 'dcx-backend',
     }
-    passive = {'Unit': {'Description', 'After'}, 'Install': {'WantedBy'}}
+    passive = {
+        'Unit': {'Description', 'After'}, 'Install': {'WantedBy'},
+        # Scheduling/restart policy and output routing do not select Python code.
+        'Service': {'Restart', 'RestartSec', 'StandardOutput', 'StandardError',
+                    'SyslogIdentifier'},
+    }
+    safe_environment = {'TZ', 'LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE',
+                        'LC_NUMERIC', 'LC_TIME', 'LC_COLLATE', 'LC_MONETARY',
+                        'LC_MESSAGES', 'LC_PAPER', 'LC_NAME', 'LC_ADDRESS',
+                        'LC_TELEPHONE', 'LC_MEASUREMENT', 'LC_IDENTIFICATION'}
     section, starts, seen = 'Service', [], set()
     for raw in service.replace('\\\n', ' ').splitlines():
         line = raw.strip()
@@ -255,7 +271,7 @@ def _deployment_entrypoints(root):
         key, value = key.strip(), value.strip()
         if not separator:
             _unsupported(f'systemd 구문: {line}')
-        if (section, key) in seen:
+        if (section, key) in seen and (section, key) != ('Service', 'Environment'):
             _unsupported(f'systemd 중복 지시어 {key}')
         seen.add((section, key))
         if key == 'ExecStart' and section == 'Service':
@@ -263,16 +279,34 @@ def _deployment_entrypoints(root):
                 starts.append(shlex.split(value))
             except ValueError as exc:
                 _unsupported(f'ExecStart 구문: {exc}')
+        elif section == 'Service' and key == 'Environment':
+            try:
+                assignments = shlex.split(value)
+            except ValueError as exc:
+                _unsupported(f'Environment 구문: {exc}')
+            # An empty assignment resets previous entries, including pinned PATH.
+            if not assignments:
+                _unsupported('Environment 초기화')
+            for assignment in assignments:
+                name, equals, setting = assignment.partition('=')
+                if not equals or not (
+                    name in safe_environment or
+                    (name == 'PATH' and setting ==
+                     '/home/ubuntu/dcx_agent/backend/venv/bin:/usr/bin')
+                ):
+                    _unsupported(f'Environment {assignment}')
         elif key in passive.get(section, set()):
             continue
         elif section != 'Service' or key not in pinned or value != pinned[key]:
             _unsupported(f'systemd {section}.{key}={value}')
     if len(starts) != 1 or not starts[0]:
         _unsupported('단일 ExecStart 필요')
+    if ('Service', 'WorkingDirectory') not in seen:
+        _unsupported('WorkingDirectory 지시어 필수')
     command = starts[0]
     if command[0] not in {'gunicorn', '/home/ubuntu/dcx_agent/backend/venv/bin/gunicorn'}:
         _unsupported(f'ExecStart 실행 파일 {command[0]}')
-    application = _gunicorn_app(command[1:])
+    application = _gunicorn_app(command[1:], root)
     assert application == 'app.main:app', f'운영 진입점 변경: {application}; {_RECONNECT}'
     # Gunicorn implicitly executes this config even without -c. No config Python
     # entrypoint is supported; rejecting it keeps the complete accepted entrypoint
@@ -391,6 +425,8 @@ def guard_repo(tmp_path):
         'scripts/systemd/dcx-backend.service': 'ExecStart=gunicorn app.main:app\n',
     }
     def write(path, text):
+        if path == 'scripts/systemd/dcx-backend.service':
+            text = '[Service]\nWorkingDirectory=/home/ubuntu/dcx_agent/backend\n' + text
         target = tmp_path / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding='utf-8')
@@ -461,8 +497,10 @@ def test_collection_scope(guard_repo):
     root, write = guard_repo
     included = ['__init__.py', 'new_package/__init__.py', 'new_package/nested/writer.py',
                 'namespace/bridge.py', 'docs/example.py', 'frontend/tool.py',
-                'resources/tests/fixture.py', '.local/utility.py', 'scripts/tests/tool.py']
-    excluded = ['backend/tests/fixture.py', 'venv/lib/tool.py', '.venv/lib/tool.py',
+                'resources/tests/fixture.py', '.local/utility.py', 'scripts/tests/tool.py',
+                'backend/tests/fixture.py', 'backend/tests/__init__.py']
+    excluded = ['backend/tests/test_fixture.py', 'backend/tests/conftest.py',
+                'venv/lib/tool.py', '.venv/lib/tool.py',
                 'frontend/node_modules/pkg/tool.py', 'new_package/__pycache__/tool.py',
                 '.tmp/probe.py', 'backend/.tmp/probe.py', 'backend/venv/tool.py']
     for path in included + excluded:
@@ -581,3 +619,87 @@ def test_implicit_config_is_rejected(guard_repo, path):
     write(path, 'import workflow')
     with pytest.raises(AssertionError, match='자동 실행 설정 파일'):
         _assert_legacy_isolated(root, _production_sources(root))
+
+
+@pytest.mark.parametrize('base,shadow', [
+    ('backend', 'uvicorn/workers.py'), ('backend', 'uvicorn.py'),
+    ('', 'uvicorn/__init__.py'), ('', 'uvicorn/workers.py'),
+])
+def test_round_four_worker_shadow(guard_repo, monkeypatch, base, shadow):
+    root, write = guard_repo
+    write('scripts/systemd/dcx-backend.service',
+          'ExecStart=gunicorn app.main:app -k uvicorn.workers.UvicornWorker\n')
+    if shadow == 'uvicorn/workers.py' and base == 'backend':
+        write('backend/uvicorn/__init__.py', '')
+    write(str(Path(base) / shadow),
+          'import tests.maintenance\nclass UvicornWorker: pass\n')
+    write('backend/tests/maintenance.py',
+          'from app.services import s3\ns3.save_json("sessions/x/session.json", {})')
+    monkeypatch.setitem(globals(), '_REPO', root)
+    for guard in (test_legacy_workflow_is_isolated, test_no_direct_session_body_writes):
+        with pytest.raises(AssertionError, match='로컬 worker 모듈'):
+            guard()
+
+
+@pytest.mark.parametrize('path', [
+    'backend/tests/maintenance.py', 'backend/tests/__init__.py',
+    'backend/tests/helpers/writer.py',
+])
+def test_round_four_non_test_writer(guard_repo, monkeypatch, path):
+    root, write = guard_repo
+    write(path, 's3.save_json("sessions/x/session.json", {})')
+    monkeypatch.setitem(globals(), '_REPO', root)
+    with pytest.raises(AssertionError, match='직접 본문 쓰기'):
+        test_no_direct_session_body_writes()
+
+
+def test_round_four_missing_working_directory(guard_repo):
+    root, write = guard_repo
+    service = root / 'scripts/systemd/dcx-backend.service'
+    deployed = (_REPO / 'scripts/systemd/dcx-backend.service').read_text()
+    service.write_text('\n'.join(line for line in deployed.splitlines()
+                                 if not line.startswith('WorkingDirectory=')))
+    with pytest.raises(AssertionError, match='WorkingDirectory.*필수'):
+        _deployment_entrypoints(root)
+
+
+@pytest.mark.parametrize('directive', [
+    'Environment="TZ=Asia/Seoul"', 'RestartSec=5',
+    'StandardOutput=append:/var/log/dcx.log',
+    'Environment="LANG=ko_KR.UTF-8" "LC_TIME=ko_KR.UTF-8"',
+])
+def test_round_four_operational_settings(guard_repo, directive):
+    root, write = guard_repo
+    deployed = (_REPO / 'scripts/systemd/dcx-backend.service').read_text()
+    key = directive.split('=', 1)[0]
+    if key == 'Environment':
+        deployed = deployed.replace('[Service]', '[Service]\n' + directive)
+    else:
+        deployed = '\n'.join(directive if line.startswith(key + '=') else line
+                             for line in deployed.splitlines())
+    (root / 'scripts/systemd/dcx-backend.service').write_text(deployed)
+    _assert_legacy_isolated(root, _production_sources(root))
+
+
+@pytest.mark.parametrize('value', [
+    'PYTHONPATH=/tmp/shadow', 'PYTHONHOME=/tmp/shadow',
+    'GUNICORN_CMD_ARGS=-c deploy.py', 'LD_PRELOAD=/tmp/shadow.so',
+    'PATH=/tmp/shadow', 'TZ=Asia/Seoul PYTHONPATH=/tmp/shadow',
+])
+def test_round_four_execution_environment(guard_repo, value):
+    root, write = guard_repo
+    write('scripts/systemd/dcx-backend.service',
+          f'Environment={value}\nExecStart=gunicorn app.main:app\n')
+    with pytest.raises(AssertionError, match='배포 해석 미지원:.*Environment'):
+        _deployment_entrypoints(root)
+
+
+@pytest.mark.parametrize('path', [
+    'backend/tests/test_fixture.py', 'backend/tests/conftest.py',
+    'backend/tests/nested/test_race.py',
+])
+def test_round_four_test_writers_exempt(guard_repo, monkeypatch, path):
+    root, write = guard_repo
+    write(path, 's3.save_json("sessions/x/session.json", {})')
+    monkeypatch.setitem(globals(), '_REPO', root)
+    test_no_direct_session_body_writes()
