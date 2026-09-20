@@ -13,6 +13,24 @@ _MAPPING_VISIBILITY_ATTEMPTS = 10
 _MAPPING_VISIBILITY_DELAY = 0.2
 
 
+# 잠정: replace this dictionary as a unit after reviewing Korean cafe data.
+# Dimension names are defined by evidence.DIMENSIONS; matching is exact tokens.
+PROVISIONAL_DIMENSION_LEXICON: dict[str, frozenset[str]] = {
+    "Sense": frozenset({"소리", "소음", "냄새", "향기", "촉감", "색감", "밝기", "맛있다",
+                        "시끄럽다", "시끄러워요", "눈부시다", "noise", "smell", "texture"}),
+    "Feel": frozenset({"만족", "불만", "불안", "걱정", "기쁨", "실망", "짜증", "행복",
+                       "만족해요", "불안해요", "실망했어요", "happy", "anxiety", "frustrated"}),
+    "Think": frozenset({"생각", "비교", "고민", "이해", "판단", "궁금", "정보", "학습",
+                        "고민이에요", "궁금해요", "compare", "think", "understand"}),
+    "Act": frozenset({"사용", "구매", "시도", "설치", "실행", "방문", "신청", "예약",
+                      "사용했어요", "구매했어요", "설치했어요", "use", "buy", "try"}),
+    "Relate": frozenset({"가족", "친구", "이웃", "동료", "소통", "공유", "모임", "함께",
+                         "친구랑", "가족과", "family", "friends", "community"}),
+    "Outcome": frozenset({"결과", "효과", "성과", "개선", "해결", "성공", "실패", "절약",
+                          "효과가", "해결됐어요", "result", "improvement", "success"}),
+}
+
+
 def update_context_mappings(sid: str, mappings: list[dict]) -> None:
     """T4 boundary: update document scopes before evidence retrieval.
 
@@ -133,6 +151,19 @@ def update_doc_metadata_batch(sid: str, updates: Iterable[tuple[str, dict]]) -> 
         raise ValueError(f"Document vectors missing after metadata update: {sorted(missing)}")
 
 
+def _provisional_tokens(hit: dict) -> set[str]:
+    """Shared kw/title/desc tokenization for provisional search enrichment."""
+    tokens = set()
+    for key in ("kw", "title", "desc"):
+        value = hit.get(key)
+        parts = value if isinstance(value, list) else [value]
+        for part in parts:
+            if isinstance(part, str):
+                tokens.update(token for token in re.findall(r"[^\W_]+", part.lower())
+                              if len(token) > 1)
+    return tokens
+
+
 def provisional_combo_rarities(hits: list[dict]) -> list[float]:
     """잠정: uncalibrated lexical rarity; requires empirical review before adoption.
 
@@ -140,17 +171,7 @@ def provisional_combo_rarities(hits: list[dict]) -> list[float]:
     Jaccard similarity to all other hits in this search result, clipped to
     [0, 1]. Singletons and empty token sets receive no bonus (0.0).
     """
-    vocabularies = []
-    for hit in hits:
-        tokens = set()
-        for key in ("kw", "title", "desc"):
-            value = hit.get(key)
-            parts = value if isinstance(value, list) else [value]
-            for part in parts:
-                if isinstance(part, str):
-                    tokens.update(token for token in re.findall(r"[^\W_]+", part.lower())
-                                  if len(token) > 1)
-        vocabularies.append(tokens)
+    vocabularies = [_provisional_tokens(hit) for hit in hits]
     rarities = []
     for i, tokens in enumerate(vocabularies):
         if len(hits) < 2 or not tokens:
@@ -162,6 +183,20 @@ def provisional_combo_rarities(hits: list[dict]) -> list[float]:
         ) / (len(hits) - 1)
         rarities.append(max(0.0, min(1.0, 1.0 - mean_similarity)))
     return rarities
+
+
+def provisional_dims(hits: list[dict]) -> list[list[str]]:
+    """잠정: uncalibrated lexical dimensions; requires Korean cafe data review.
+
+    Return exact lexicon matches in canonical dimension order, or an empty
+    list for unmatched hits. No morphology, inference or external calls.
+    """
+    # Local import avoids the evidence -> pinecone_svc module import cycle.
+    from app.services.evidence import DIMENSIONS
+
+    return [[dimension for dimension in DIMENSIONS
+             if tokens & PROVISIONAL_DIMENSION_LEXICON[dimension]]
+            for tokens in map(_provisional_tokens, hits)]
 
 
 def search_similar(
@@ -184,11 +219,12 @@ def search_similar(
         for key, value in filters.items():
             if key not in _SCOPE_KEYS:
                 raise ValueError(f"Unsupported scope filter: {key}")
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"{key} must be a nonempty string")
             if key in scopes and scopes[key] != value:
                 raise ValueError(f"Conflicting scope filter: {key}")
             scopes[key] = value
+    for key, value in scopes.items():
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{key} must be a nonempty string")
     try:
         index = get_index(sid)
         if index is None:
@@ -214,6 +250,9 @@ def search_similar(
             # 잠정: no empirical basis yet; replace this isolated heuristic after review.
             for hit, rarity in zip(hits, provisional_combo_rarities(hits)):
                 hit["combo_rarity"] = rarity
+            # 잠정: lexical dimensions require empirical review before adoption.
+            for hit, dims in zip(hits, provisional_dims(hits)):
+                hit["dims"] = dims
         return hits
     except Exception as e:
         if enriched:
