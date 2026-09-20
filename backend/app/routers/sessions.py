@@ -3,7 +3,7 @@ import logging
 import secrets
 from fastapi import APIRouter
 
-from app.services.s3 import load_json, list_prefixes, delete_object
+from app.services.s3 import load_json, list_prefixes
 from app.services import s3, session_body
 from app.jobs.manager import job_manager
 from app.models.schemas import SessionSaveRequest
@@ -128,10 +128,7 @@ def list_sessions():
 @router.delete("/delete-session/{sid}")
 def delete_session(sid: str):
     try:
-        # Keep the snapshot reservation so an in-flight new save stays pinned
-        # if DELETE runs between snapshot publication and body creation.
-        # Recreating this SID intentionally inherits its original settings.
-        delete_object(f"sessions/{sid}/session.json")
+        session_body.delete(sid)
         return {"status": "ok"}
     except Exception as e:
         return {"status": "error", "error": str(e)}

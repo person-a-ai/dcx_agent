@@ -580,7 +580,7 @@ def test_delayed_worker_cannot_encounter_body_only_save(client, monkeypatch, pau
     monkeypatch.setattr(s3, 'save_json_cas', cas)
     monkeypatch.setattr(s3, 'save_jsonl', save)
     monkeypatch.setattr(s3, 'list_objects_strict', listing)
-    monkeypatch.setattr(sessions, 'delete_object', delete)
+    monkeypatch.setattr(s3, 'delete_object', delete)
     original_normalize = sessions._normalize_known_insights
 
     def normalize(data):
@@ -744,10 +744,9 @@ def test_change012_legacy_delete_recreate_interleaving(client, monkeypatch):
 
 @pytest.mark.parametrize('failure', [None, 'body', 'snapshot'])
 def test_change012_delete_retains_snapshot_and_handles_body_failure(client, monkeypatch, failure):
-    from app.routers import sessions
     assert client.post('/save-session', json={'sid': 'delete', 'data': {'step': 1}}).json()['status'] == 'saved'
     snapshot = s3.load_json_strict('sessions/delete/registry.json')
-    original = sessions.delete_object
+    original = s3.delete_object
     calls = []
 
     def delete(key):
@@ -756,7 +755,7 @@ def test_change012_delete_retains_snapshot_and_handles_body_failure(client, monk
             raise OSError('delete unavailable')
         return original(key)
 
-    monkeypatch.setattr(sessions, 'delete_object', delete)
+    monkeypatch.setattr(s3, 'delete_object', delete)
     result = client.delete('/delete-session/delete').json()
     assert result['status'] == ('error' if failure == 'body' else 'ok')
     expected = ['sessions/delete/session.json']
@@ -764,6 +763,11 @@ def test_change012_delete_retains_snapshot_and_handles_body_failure(client, monk
     assert (s3.load_json_strict(expected[0]) is not None) == (failure == 'body')
     # A snapshot deletion failure is unreachable: DELETE must never touch it.
     assert s3.load_json_strict('sessions/delete/registry.json') == snapshot
+    if failure != 'body':
+        assert client.get('/sessions').json() == {'status': 'ok', 'sessions': []}
+        assert client.delete('/delete-session/delete').json() == {'status': 'ok'}
+        assert s3.load_json_strict(expected[0]) is None
+        assert s3.load_json_strict('sessions/delete/registry.json') == snapshot
 
 
 def test_change012_list_omits_reservations_and_empty_prefixes(client):

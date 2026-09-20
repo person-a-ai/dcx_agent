@@ -35,3 +35,10 @@ def commit(observed: Observation, data: dict, *, allow_create: bool = False) -> 
             raise FileNotFoundError(f"Session not found: {observed.sid}")
         start_session(observed.sid)
     s3.save_json_cas(observed.key, data, observed.version)
+
+
+def delete(sid: str) -> None:
+    # Keep the snapshot reservation so an in-flight new save stays pinned
+    # if DELETE runs between snapshot publication and body creation.
+    # Recreating this SID intentionally inherits its original settings.
+    s3.delete_object(f"sessions/{sid}/session.json")
