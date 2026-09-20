@@ -1,6 +1,7 @@
 """Versioned configuration using the existing s3 storage abstraction.
 
-The save-session route calls start_session(sid) before saving the session body.
+The save-session route passes its initial body to start_session. Its create-only
+body write arbitrates first-save ownership before publishing the captured snapshot.
 T12b must consume for_session(sid). Existing sessions cannot be silently assigned today's config.
 Snapshots are separate session sidecars so ordinary session saves cannot replace
 configuration. No snapshot update/delete operation is exposed.
@@ -183,10 +184,14 @@ class Registry:
             s3.save_json_cas(_STATE_KEY, state, version)
             return deepcopy(collection)
 
-    def start_session(self, sid):
-        """Idempotently pin a NEW session, before its first session.json save.
+    def start_session(self, sid, initial_body=None):
+        """Idempotently pin a NEW session at its first session.json creation.
 
         Refuse legacy sessions. No first-use lazy pinning, migration or rebind.
+        Direct callers reserve an empty body. If publication fails after body
+        creation (including process death), leave it unpinned; never reread live
+        settings to repair it. An already-running owner may publish only the
+        configuration captured before that first body creation.
         """
         key = _session_key(sid)
         with _LOCK:
@@ -200,6 +205,19 @@ class Registry:
                             prompt_set=state['prompts']['version'],
                             constants_version=state['constants']['version'],
                             constants=state['constants']['items'], prompts=state['prompts']['items'])
+            # The body key is the shared first-save decision, including the
+            # route's unconditional body-only fallback on storage failure. An
+            # absence check on the sidecar cannot arbitrate that race. Capture
+            # config BEFORE this atomic create; only its winner may publish it.
+            # A failed/ambiguous create is never retried with current config.
+            try:
+                s3.save_json_cas(f'sessions/{sid}/session.json',
+                                 {} if initial_body is None else initial_body, None)
+            except s3.StorageConflict:
+                winner = s3.load_json_strict(key)
+                if winner is None:
+                    raise MissingSnapshot('Session already started without a readable snapshot')
+                return _freeze(winner)
             try:
                 s3.save_json_cas(key, snapshot, None)
             except s3.StorageConflict:

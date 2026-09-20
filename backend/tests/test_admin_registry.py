@@ -269,13 +269,18 @@ def test_save_legacy_session_preserves_data_without_rebinding(client):
     assert client.get('/api/session/legacy/registry').status_code == 409
 
 
-@pytest.mark.parametrize('failure', ['read', 'list', 'state', 'write'])
+@pytest.mark.parametrize('failure', ['read', 'list', 'state', 'write', 'snapshot_write'])
 def test_save_session_snapshot_failure_does_not_lose_data(client, monkeypatch, failure):
+    original_cas = s3.save_json_cas
+
     def unavailable(*args, **kwargs):
+        if failure == 'snapshot_write' and args[0].endswith('/session.json'):
+            return original_cas(*args, **kwargs)
         raise OSError('snapshot storage unavailable')
 
     method = {'read': 'load_json_strict', 'list': 'list_objects_strict',
-              'state': 'load_json_versioned', 'write': 'save_json_cas'}[failure]
+              'state': 'load_json_versioned', 'write': 'save_json_cas',
+              'snapshot_write': 'save_json_cas'}[failure]
     with monkeypatch.context() as m:
         m.setattr(s3, method, unavailable)
         body = client.post('/save-session', json={
@@ -297,7 +302,8 @@ def test_save_session_ambiguous_snapshot_write_keeps_original(client, monkeypatc
 
     def ambiguous(*args, **kwargs):
         original(*args, **kwargs)
-        raise OSError('response lost')
+        if args[0].endswith('/registry.json'):
+            raise OSError('response lost')
 
     with monkeypatch.context() as m:
         m.setattr(s3, 'save_json_cas', ambiguous)
@@ -446,7 +452,8 @@ def test_snapshot_create_conflict_returns_winner(monkeypatch):
     winner = {'sid': 'race', 'constants_version': 99}
 
     def race(key, data, version):
-        original(key, winner, None)
+        if key.endswith('/registry.json'):
+            original(key, winner, None)
         return original(key, data, version)
 
     monkeypatch.setattr(s3, 'save_json_cas', race)
@@ -461,3 +468,135 @@ def test_snapshot_read_failure_never_rebinds(monkeypatch):
     monkeypatch.setattr(s3, 'load_json_strict', unavailable)
     with pytest.raises(OSError):
         registry.start_session('existing')
+
+
+@pytest.mark.parametrize('pause_at', ['list', 'before_create', 'after_create'])
+def test_delayed_worker_cannot_pin_after_body_only_save(client, monkeypatch, pause_at):
+    """A pauses after absence checks; B saves unpinned; edit; A resumes."""
+    from concurrent.futures import ThreadPoolExecutor
+    from copy import deepcopy
+    from threading import Event, RLock, local
+    from app.routers import sessions
+
+    objects = {}
+    storage_lock = RLock()
+    worker = local()
+    checked, resume = Event(), Event()
+
+    class WorkerLocks:
+        def __enter__(self):
+            if not hasattr(worker, 'lock'):
+                worker.lock = RLock()
+            worker.lock.acquire()
+
+        def __exit__(self, *args):
+            worker.lock.release()
+
+    def read(key):
+        with storage_lock:
+            return deepcopy(objects.get(key))
+
+    def strict_read(key):
+        if getattr(worker, 'name', None) == 'B' and key.endswith('/registry.json'):
+            raise OSError('B snapshot read unavailable')
+        return read(key)
+
+    def versioned(key):
+        value = read(key)
+        return value, None if value is None else json.dumps(value, sort_keys=True)
+
+    def save(key, value):
+        with storage_lock:
+            objects[key] = deepcopy(value)
+
+    def pause():
+        checked.set()
+        assert resume.wait(10)
+
+    def cas(key, value, expected):
+        first_body = (getattr(worker, 'name', None) == 'A'
+                      and key == 'sessions/interleaved/session.json')
+        if first_body and pause_at == 'before_create':
+            pause()
+        with storage_lock:
+            if versioned(key)[1] != expected:
+                raise s3.StorageConflict('already written')
+            save(key, value)
+        if first_body and pause_at == 'after_create':
+            pause()
+
+    def listing(prefix):
+        with storage_lock:
+            result = [key for key in objects if key.startswith(prefix)]
+        if getattr(worker, 'name', None) == 'A' and pause_at == 'list':
+            assert result == []
+            pause()
+        return result
+
+    monkeypatch.setattr(registry, '_LOCK', WorkerLocks())
+    monkeypatch.setattr(s3, 'load_json', read)
+    monkeypatch.setattr(s3, 'load_json_strict', strict_read)
+    monkeypatch.setattr(s3, 'load_json_versioned', versioned)
+    monkeypatch.setattr(s3, 'save_json_cas', cas)
+    monkeypatch.setattr(s3, 'save_jsonl', save)
+    monkeypatch.setattr(s3, 'list_objects_strict', listing)
+    monkeypatch.setattr(sessions, 'save_json', save)
+    original_normalize = sessions._normalize_known_insights
+
+    def normalize(data):
+        # Tag the actual route thread; each worker has an independent RLock.
+        worker.name = data['step']
+        return original_normalize(data)
+
+    monkeypatch.setattr(sessions, '_normalize_known_insights', normalize)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        delayed = pool.submit(client.post, '/save-session', json={
+            'sid': 'interleaved', 'data': {'step': 'A'}})
+        try:
+            assert checked.wait(10)
+            if pause_at == 'after_create':
+                assert read('sessions/interleaved/session.json') == {'step': 'A'}
+            saved = client.post('/save-session', json={
+                'sid': 'interleaved', 'data': {'step': 'B'}}).json()
+            assert saved == {'status': 'saved', 'warnings': [
+                {'code': 'registry_snapshot_unavailable'}]}
+            assert read('sessions/interleaved/session.json') == {'step': 'B'}
+            assert client.get('/api/session/interleaved/registry').status_code == 409
+            assert client.put('/api/admin/constants', json={
+                'updates': {'alpha': .07}}).status_code == 200
+        finally:
+            resume.set()
+        result = delayed.result(timeout=10).json()
+    snapshot = client.get('/api/session/interleaved/registry')
+    print('delayed save:', result, 'snapshot:', snapshot.status_code,
+          'alpha:', snapshot.json().get('constants', {}).get('alpha', {}).get('value'))
+    if pause_at == 'after_create':
+        # A's real initial body and observed config preceded B and the edit.
+        assert snapshot.status_code == 200
+        assert snapshot.json()['constants']['alpha']['value'] == .03
+        assert result == {'status': 'saved', 'warnings': []}
+        return
+    assert snapshot.status_code == 409
+    assert read('sessions/interleaved/registry.json') is None
+    assert result == {'status': 'saved', 'warnings': [{'code': 'registry_snapshot_missing'}]}
+
+
+def test_ambiguous_first_body_create_never_retries_pin(client, monkeypatch):
+    original = s3.save_json_cas
+
+    def ambiguous(key, data, version):
+        original(key, data, version)
+        if key.endswith('/session.json'):
+            raise OSError('first body persisted but response lost')
+
+    with monkeypatch.context() as m:
+        m.setattr(s3, 'save_json_cas', ambiguous)
+        result = client.post('/save-session', json={
+            'sid': 'ambiguous-body', 'data': {'step': 1}}).json()
+    assert result == {'status': 'saved', 'warnings': [{'code': 'registry_snapshot_unavailable'}]}
+    assert s3.load_json_strict('sessions/ambiguous-body/session.json') == {'step': 1}
+    client.put('/api/admin/constants', json={'updates': {'alpha': .07}})
+    result = client.post('/save-session', json={
+        'sid': 'ambiguous-body', 'data': {'step': 2}}).json()
+    assert result == {'status': 'saved', 'warnings': [{'code': 'registry_snapshot_missing'}]}
+    assert client.get('/api/session/ambiguous-body/registry').status_code == 409

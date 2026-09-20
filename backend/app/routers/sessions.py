@@ -80,11 +80,11 @@ def save_session(req: SessionSaveRequest):
     try:
         key = f"sessions/{req.sid}/session.json"
         data, warnings = _normalize_known_insights(req.data)
-        # Pin before the first body write; start_session never overwrites a pin.
+        # Atomically create the first body before publishing its observed config.
         # Configuration outages must not lose pipeline progress. A body saved
-        # without a pin remains explicitly unpinned, even after storage recovers.
+        # without a pin must never acquire newer config after storage recovers.
         try:
-            start_session(req.sid)
+            start_session(req.sid, initial_body=data)
         except MissingSnapshot:
             warnings.append({"code": "registry_snapshot_missing"})
         except Exception:
