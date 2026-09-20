@@ -524,3 +524,16 @@ def test_s3_strict_prefix_request_pagination(aws):
         'CommonPrefixes': [{'Prefix': 'x/visible/'}], 'IsTruncated': False,
     }, dict(base, ContinuationToken='next'))
     assert s3.list_prefixes_strict('x/') == ['x/visible/']
+
+
+@pytest.mark.parametrize('metadata,exception', [
+    ({'RetryAttempts': 0}, s3.StorageConflict),
+    ({'RetryAttempts': 1}, s3.StorageOutcomeUnknown),
+    ({}, s3.StorageOutcomeUnknown),
+])
+def test_change012_ifmatch_missing_key(aws, metadata, exception):
+    aws.add_client_error('put_object', service_error_code='NoSuchKey', http_status_code=404,
+                         response_meta=metadata,
+                         expected_params=dict(request(), Body=b'{}', IfMatch='"deleted"'))
+    with pytest.raises(exception):
+        s3.save_json_cas('item.json', {}, '"deleted"')

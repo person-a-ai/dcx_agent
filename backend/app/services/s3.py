@@ -462,7 +462,9 @@ def save_json_cas(key: str, data: dict, expected_version: str | None) -> None:
     try:
         s3.put_object(Bucket=settings.s3_bucket, Key=key, Body=body, **condition)
     except ClientError as exc:
-        if exc.response['Error']['Code'] in {'PreconditionFailed', 'ConditionalRequestConflict'}:
+        code = exc.response['Error']['Code']
+        if (code in {'PreconditionFailed', 'ConditionalRequestConflict'}
+                or (expected_version is not None and code == 'NoSuchKey')):
             retries = exc.response.get('ResponseMetadata', {}).get('RetryAttempts')
             if retries == 0:
                 raise StorageConflict(f'Object changed: {key}') from exc

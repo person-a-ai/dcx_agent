@@ -3,7 +3,7 @@ import logging
 import secrets
 from fastapi import APIRouter
 
-from app.services.s3 import save_json, load_json, list_prefixes, delete_object
+from app.services.s3 import load_json, list_prefixes, delete_object
 from app.services import s3
 from app.services.registry import start_session
 from app.jobs.manager import job_manager
@@ -83,9 +83,12 @@ def save_session(req: SessionSaveRequest):
         data, warnings = _normalize_known_insights(req.data)
         # Unknown body existence fails closed. Only new sessions depend on the
         # live registry; pinning must finish before their first body write.
-        if s3.load_json_strict(key) is None:
+        existing, version = s3.load_json_versioned(key)
+        if existing is None:
             start_session(req.sid)
+            expected = None
         else:
+            expected = version
             # Sidecar diagnostics are best-effort: never block ongoing progress
             # or assign current settings to a legacy session.
             try:
@@ -94,8 +97,10 @@ def save_session(req: SessionSaveRequest):
             except Exception:
                 logger.exception("Unable to read registry snapshot for session %s", req.sid)
                 warnings.append({"code": "registry_snapshot_unavailable"})
-        save_json(key, data)
+        s3.save_json_cas(key, data, expected)
         return {"status": "saved", "warnings": warnings}
+    except s3.StorageConflict as e:
+        return {"status": "error", "code": "storage_conflict", "error": str(e), "warnings": warnings}
     except Exception as e:
         return {"status": "error", "error": str(e), "warnings": warnings}
 
@@ -116,10 +121,8 @@ def list_sessions():
         for p in prefixes:
             sid = p.replace("sessions/", "").rstrip("/")
             d = load_json(f"sessions/{sid}/session.json")
-            if d:
+            if d is not None:
                 sessions.append({"sid": sid, "bk": d.get("bk", ""), "step": d.get("step", "")})
-            else:
-                sessions.append({"sid": sid, "bk": "", "step": ""})
         return {
             "status": "ok",
             "sessions": sorted(sessions, key=lambda x: x["sid"], reverse=True)[:20],
@@ -131,6 +134,9 @@ def list_sessions():
 @router.delete("/delete-session/{sid}")
 def delete_session(sid: str):
     try:
+        # Keep the snapshot reservation so an in-flight new save stays pinned
+        # if DELETE runs between snapshot publication and body creation.
+        # Recreating this SID intentionally inherits its original settings.
         delete_object(f"sessions/{sid}/session.json")
         return {"status": "ok"}
     except Exception as e:

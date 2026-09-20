@@ -289,30 +289,38 @@ def test_existing_snapshot_survives_live_registry_capture_failure(client, monkey
 
 @pytest.mark.parametrize('failure', ['read', 'list', 'state', 'write', 'snapshot_write'])
 def test_new_session_snapshot_failure_leaves_no_body(client, monkeypatch, failure):
-    original_cas = s3.save_json_cas
-
-    def unavailable(*args, **kwargs):
-        if failure == 'snapshot_write' and args[0].endswith('/session.json'):
-            return original_cas(*args, **kwargs)
-        raise OSError('snapshot storage unavailable')
-
+    reached = []
+    target = {'read': 'sessions/failed-pin/registry.json',
+              'list': 'sessions/failed-pin/', 'state': 'admin/registry.json',
+              'write': 'sessions/failed-pin/session.json',
+              'snapshot_write': 'sessions/failed-pin/registry.json'}[failure]
     method = {'read': 'load_json_strict', 'list': 'list_objects_strict',
               'state': 'load_json_versioned', 'write': 'save_json_cas',
               'snapshot_write': 'save_json_cas'}[failure]
+    original = getattr(s3, method)
+
+    def unavailable(*args, **kwargs):
+        if args[0] == target:
+            reached.append(args[0])
+            raise OSError('snapshot storage unavailable')
+        return original(*args, **kwargs)
+
     with monkeypatch.context() as m:
         m.setattr(s3, method, unavailable)
         body = client.post('/save-session', json={
             'sid': 'failed-pin', 'data': {'step': 1, 'known_insights': []}}).json()
+    assert reached == [target]
     assert s3.load_json_strict('sessions/failed-pin/session.json') is None
     assert body['status'] == 'error'
     assert body['warnings'] == [
         {'code': 'known_insights_out_of_range', 'count': 0, 'expected': [5, 10]}]
-    assert s3.load_json_strict('sessions/failed-pin/registry.json') is None
+    assert (s3.load_json_strict('sessions/failed-pin/registry.json') is not None) == (failure == 'write')
     assert client.put('/api/admin/constants', json={'updates': {'alpha': .07}}).status_code == 200
     assert client.post('/save-session', json={
         'sid': 'failed-pin', 'data': {'step': 2}}).json() == {
             'status': 'saved', 'warnings': []}
-    assert client.get('/api/session/failed-pin/registry').json()['constants']['alpha']['value'] == .07
+    assert client.get('/api/session/failed-pin/registry').json()['constants']['alpha']['value'] == (
+        .03 if failure == 'write' else .07)
 
 
 def test_save_session_ambiguous_snapshot_write_keeps_original(client, monkeypatch):
@@ -525,7 +533,8 @@ def test_delayed_worker_cannot_encounter_body_only_save(client, monkeypatch, pau
         return read(key)
 
     def versioned(key):
-        if getattr(worker, 'name', None) == 'A' and pause_at == 'state_read':
+        if (getattr(worker, 'name', None) == 'A' and pause_at == 'state_read'
+                and key == 'admin/registry.json'):
             pause()
         value = read(key)
         return value, None if value is None else json.dumps(value, sort_keys=True)
@@ -571,7 +580,6 @@ def test_delayed_worker_cannot_encounter_body_only_save(client, monkeypatch, pau
     monkeypatch.setattr(s3, 'save_json_cas', cas)
     monkeypatch.setattr(s3, 'save_jsonl', save)
     monkeypatch.setattr(s3, 'list_objects_strict', listing)
-    monkeypatch.setattr(sessions, 'save_json', save)
     monkeypatch.setattr(sessions, 'delete_object', delete)
     original_normalize = sessions._normalize_known_insights
 
@@ -612,11 +620,12 @@ def test_delayed_worker_cannot_encounter_body_only_save(client, monkeypatch, pau
         result = delayed.result(timeout=10).json()
     assert result == {'status': 'saved', 'warnings': []}
     snapshot = client.get('/api/session/interleaved/registry')
+    # Even DELETE immediately after publication must leave A's body pinned.
     assert snapshot.status_code == 200
     expected = .03 if pause_at in ('before_create', 'after_create') else .07
     assert snapshot.json()['constants']['alpha']['value'] == expected
     assert read('sessions/interleaved/session.json') == {'step': 'A'}
-    # A is the first successful save. Later edits/deletion cannot rebind its SID.
+    # DELETE retains the reservation; same-SID recreation inherits old settings.
     assert client.delete('/delete-session/interleaved').json() == {'status': 'ok'}
     assert client.put('/api/admin/constants', json={'updates': {'alpha': .09}}).status_code == 200
     assert client.post('/save-session', json={
@@ -626,18 +635,18 @@ def test_delayed_worker_cannot_encounter_body_only_save(client, monkeypatch, pau
 
 @pytest.mark.parametrize('persisted', [False, True])
 def test_failed_body_save_retains_pin_for_retry(client, monkeypatch, persisted):
-    from app.routers import sessions
+    original = s3.save_json_cas
 
-    original = sessions.save_json
-
-    def fail(key, data):
+    def fail(key, data, expected):
+        if not key.endswith('/session.json'):
+            return original(key, data, expected)
         assert s3.load_json_strict(key.replace('session.json', 'registry.json')) is not None
         if persisted:
-            original(key, data)
+            original(key, data, expected)
         raise OSError('body write failed or response lost')
 
     with monkeypatch.context() as m:
-        m.setattr(sessions, 'save_json', fail)
+        m.setattr(s3, 'save_json_cas', fail)
         result = client.post('/save-session', json={
             'sid': 'ambiguous-body', 'data': {'step': 1}}).json()
     assert result['status'] == 'error'
@@ -678,3 +687,141 @@ def test_existing_save_bypasses_registry_initialization(client, monkeypatch, leg
     assert original(f'sessions/{sid}/session.json') == {'step': 2}
     if legacy:
         assert original(f'sessions/{sid}/registry.json') is None
+
+
+def test_change012_legacy_delete_recreate_interleaving(client, monkeypatch):
+    """Real routes and disk CAS; wrappers only pause request execution."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    key = 'sessions/legacy/session.json'
+    s3.save_json(key, {'step': 'old'})
+    c_checked, c_resume, a_checked, a_resume = (Event() for _ in range(4))
+    original_read = s3.load_json_strict
+    original_list = s3.list_objects_strict
+
+    def read(key):
+        result = original_read(key)
+        if key == 'sessions/legacy/registry.json' and not c_checked.is_set():
+            assert result is None
+            c_checked.set()
+            assert c_resume.wait(10)
+        return result
+
+    def listing(prefix):
+        result = original_list(prefix)
+        if prefix == 'sessions/legacy/' and not result:
+            a_checked.set()
+            assert a_resume.wait(10)
+        return result
+
+    monkeypatch.setattr(s3, 'load_json_strict', read)
+    monkeypatch.setattr(s3, 'list_objects_strict', listing)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        c = pool.submit(client.post, '/save-session', json={'sid': 'legacy', 'data': {'step': 'C'}})
+        try:
+            assert c_checked.wait(10)  # 1: legacy branch, before write
+            assert client.delete('/delete-session/legacy').json() == {'status': 'ok'}
+            assert client.put('/api/admin/constants', json={'updates': {'alpha': .07}}).status_code == 200
+            a = pool.submit(client.post, '/save-session', json={'sid': 'legacy', 'data': {'step': 'A'}})
+            assert a_checked.wait(10)  # 3: absent body, snapshot and listing
+            c_resume.set()
+            c_result = c.result(timeout=10).json()  # 4: stale writer
+            body_after_c = s3.load_json_strict(key)
+            snapshot_after_c = s3.load_json_strict('sessions/legacy/registry.json')
+            a_resume.set()
+            a_result = a.result(timeout=10).json()  # 5: new lifecycle
+        finally:
+            c_resume.set()
+            a_resume.set()
+    assert c_result['status'] == 'error', c_result
+    assert c_result['code'] == 'storage_conflict'
+    assert body_after_c is None and snapshot_after_c is None
+    assert a_result == {'status': 'saved', 'warnings': []}
+    assert client.get('/session/legacy').json()['data'] == {'step': 'A'}
+    assert client.get('/api/session/legacy/registry').json()['constants']['alpha']['value'] == .07
+
+
+@pytest.mark.parametrize('failure', [None, 'body', 'snapshot'])
+def test_change012_delete_retains_snapshot_and_handles_body_failure(client, monkeypatch, failure):
+    from app.routers import sessions
+    assert client.post('/save-session', json={'sid': 'delete', 'data': {'step': 1}}).json()['status'] == 'saved'
+    snapshot = s3.load_json_strict('sessions/delete/registry.json')
+    original = sessions.delete_object
+    calls = []
+
+    def delete(key):
+        calls.append(key)
+        if failure and key.endswith('/session.json' if failure == 'body' else '/registry.json'):
+            raise OSError('delete unavailable')
+        return original(key)
+
+    monkeypatch.setattr(sessions, 'delete_object', delete)
+    result = client.delete('/delete-session/delete').json()
+    assert result['status'] == ('error' if failure == 'body' else 'ok')
+    expected = ['sessions/delete/session.json']
+    assert calls == expected
+    assert (s3.load_json_strict(expected[0]) is not None) == (failure == 'body')
+    # A snapshot deletion failure is unreachable: DELETE must never touch it.
+    assert s3.load_json_strict('sessions/delete/registry.json') == snapshot
+
+
+def test_change012_list_omits_reservations_and_empty_prefixes(client):
+    registry.start_session('reserved')
+    s3.save_json('sessions/artifacts/result.json', {'result': 1})
+    s3.save_json('sessions/empty/session.json', {})
+    assert client.get('/sessions').json() == {
+        'status': 'ok', 'sessions': [{'sid': 'empty', 'bk': '', 'step': ''}]}
+
+
+def test_change012_delete_immediately_after_snapshot_publish(client, monkeypatch):
+    """Real routes and disk CAS; pause only after the snapshot is persisted."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    published, resume = Event(), Event()
+    original = s3.save_json_cas
+    snapshot_key = 'sessions/publish-delete/registry.json'
+    body_key = 'sessions/publish-delete/session.json'
+
+    def cas(key, data, expected):
+        result = original(key, data, expected)
+        if key == snapshot_key:
+            published.set()
+            assert resume.wait(10)
+        return result
+
+    monkeypatch.setattr(s3, 'save_json_cas', cas)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(client.post, '/save-session', json={
+            'sid': 'publish-delete', 'data': {'step': 'A'}})
+        try:
+            assert published.wait(10)
+            snapshot = s3.load_json_strict(snapshot_key)
+            assert snapshot is not None
+            assert s3.load_json_strict(body_key) is None
+            assert client.delete('/delete-session/publish-delete').json() == {'status': 'ok'}
+        finally:
+            resume.set()
+        result = pending.result(timeout=10).json()
+    assert result == {'status': 'saved', 'warnings': []}
+    assert s3.load_json_strict(body_key) == {'step': 'A'}
+    assert s3.load_json_strict(snapshot_key) == snapshot
+    assert client.get('/api/session/publish-delete/registry').json() == snapshot
+
+
+def test_change012_deleted_pinned_sid_inherits_original_settings(client):
+    """Retaining the reservation is intentional: old settings are safer than an unpinned body."""
+    assert client.post('/save-session', json={
+        'sid': 'reuse', 'data': {'step': 'old'}}).json() == {'status': 'saved', 'warnings': []}
+    snapshot = s3.load_json_strict('sessions/reuse/registry.json')
+    assert snapshot['constants']['alpha']['value'] == .03
+    assert client.delete('/delete-session/reuse').json() == {'status': 'ok'}
+    assert s3.load_json_strict('sessions/reuse/session.json') is None
+    assert client.get('/sessions').json() == {'status': 'ok', 'sessions': []}
+    assert client.put('/api/admin/constants', json={'updates': {'alpha': .09}}).status_code == 200
+    assert client.post('/save-session', json={
+        'sid': 'reuse', 'data': {'step': 'new'}}).json() == {'status': 'saved', 'warnings': []}
+    assert s3.load_json_strict('sessions/reuse/session.json') == {'step': 'new'}
+    assert s3.load_json_strict('sessions/reuse/registry.json') == snapshot
+    assert client.get('/api/session/reuse/registry').json() == snapshot
