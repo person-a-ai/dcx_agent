@@ -32,7 +32,7 @@ def _local_path(key: str) -> Path:
 
 def _internal_key(key: str) -> bool:
     # Reserved in every path component: artifacts must never use .storage-*.
-    # All local mutations reject these names; reads also hide crash leftovers.
+    # Both backends reject these names in mutations and hide them in reads.
     return any(part.startswith('.storage-') for part in Path(key).parts)
 
 
@@ -159,10 +159,14 @@ s3 = None if _USE_LOCAL else _init_s3_client()
 
 def _s3_load_data(prefix: str) -> list[dict]:
     """Legacy best-effort read: swallows listing/read and per-line JSON failures; returns partial data."""
+    if _internal_key(prefix):
+        return []
     all_data: list[dict] = []
     try:
         resp = s3.list_objects_v2(Bucket=settings.s3_bucket, Prefix=prefix)
         for f in resp.get("Contents", []):
+            if _internal_key(f["Key"]):
+                continue
             body = s3.get_object(Bucket=settings.s3_bucket, Key=f["Key"])["Body"]
             for line in body.read().decode("utf-8").strip().split("\n"):
                 if line:
@@ -176,11 +180,15 @@ def _s3_load_data(prefix: str) -> list[dict]:
 
 
 def _s3_save_jsonl(key: str, data: list[dict]) -> None:
+    if _internal_key(key):
+        raise ValueError(f'S3 storage name is reserved: {key}')
     body = "\n".join(json.dumps(r, ensure_ascii=False) for r in data).encode("utf-8")
     s3.put_object(Bucket=settings.s3_bucket, Key=key, Body=body)
 
 
 def _s3_save_json(key: str, data: dict) -> None:
+    if _internal_key(key):
+        raise ValueError(f'S3 storage name is reserved: {key}')
     s3.put_object(
         Bucket=settings.s3_bucket,
         Key=key,
@@ -190,6 +198,8 @@ def _s3_save_json(key: str, data: dict) -> None:
 
 def _s3_load_json(key: str) -> dict | None:
     """Legacy read: swallows all get/read/decode failures and returns None, just as for absence."""
+    if _internal_key(key):
+        return None
     try:
         obj = s3.get_object(Bucket=settings.s3_bucket, Key=key)
         return json.loads(obj["Body"].read().decode("utf-8"))
@@ -200,9 +210,12 @@ def _s3_load_json(key: str) -> dict | None:
 
 def _s3_list_objects(prefix: str) -> list[dict]:
     """Legacy listing: swallows all listing failures and returns an empty list."""
+    if _internal_key(prefix):
+        return []
     try:
         resp = s3.list_objects_v2(Bucket=settings.s3_bucket, Prefix=prefix)
-        return resp.get("Contents", [])
+        return [item for item in resp.get("Contents", [])
+                if not _internal_key(item["Key"])]
     except Exception as e:
         logger.error("S3 list_objects failed for prefix=%s: %s", prefix, e)
         return []
@@ -210,17 +223,22 @@ def _s3_list_objects(prefix: str) -> list[dict]:
 
 def _s3_list_prefixes(prefix: str) -> list[str]:
     """Legacy listing: swallows all listing failures and returns an empty list."""
+    if _internal_key(prefix):
+        return []
     try:
         resp = s3.list_objects_v2(
             Bucket=settings.s3_bucket, Prefix=prefix, Delimiter="/"
         )
-        return [p["Prefix"] for p in resp.get("CommonPrefixes", [])]
+        return [p["Prefix"] for p in resp.get("CommonPrefixes", [])
+                if not _internal_key(p["Prefix"])]
     except Exception as e:
         logger.error("S3 list_prefixes failed for prefix=%s: %s", prefix, e)
         return []
 
 
 def _s3_delete_object(key: str) -> None:
+    if _internal_key(key):
+        raise ValueError(f'S3 storage name is reserved: {key}')
     s3.delete_object(Bucket=settings.s3_bucket, Key=key)
 
 
@@ -323,7 +341,7 @@ def _version(body: bytes | None) -> str | None:
 
 
 def load_json_versioned(key: str) -> tuple[dict | None, str | None]:
-    """Strict read plus opaque CAS token; (None, None) means absent only.
+    """Strict read plus opaque CAS token; (None, None) means absent or reserved.
 
     Local tokens hash the exact bytes read (no mtime granularity/size collisions).
     S3 tokens are ETags from that same GET. All other failures propagate.
@@ -335,6 +353,8 @@ def load_json_versioned(key: str) -> tuple[dict | None, str | None]:
             return None, None
         token = _version(body)
     else:
+        if _internal_key(key):
+            return None, None
         from botocore.exceptions import ClientError
         try:
             obj = s3.get_object(Bucket=settings.s3_bucket, Key=key)
@@ -354,17 +374,20 @@ def load_json_versioned(key: str) -> tuple[dict | None, str | None]:
 
 
 def load_json_strict(key: str) -> dict | None:
-    """Return None only for absence; propagate storage and decoding failures."""
+    """Return None for absent/reserved keys; propagate storage and decoding failures."""
     return load_json_versioned(key)[0]
 
 
 def list_objects_strict(prefix: str) -> list[dict]:
     """Complete listing; errors propagate rather than masquerading as absence."""
     if not _USE_LOCAL:
+        if _internal_key(prefix):
+            return []
         result = []
         paginator = s3.get_paginator('list_objects_v2')
         for page in paginator.paginate(Bucket=settings.s3_bucket, Prefix=prefix):
-            result.extend(page.get('Contents', []))
+            result.extend(item for item in page.get('Contents', [])
+                          if not _internal_key(item['Key']))
         return result
     if _internal_key(prefix):
         return []
@@ -390,6 +413,31 @@ def list_objects_strict(prefix: str) -> list[dict]:
     return result
 
 
+def list_prefixes_strict(prefix: str) -> list[str]:
+    """List immediate child prefixes completely; propagate storage errors."""
+    if _internal_key(prefix):
+        return []
+    if not _USE_LOCAL:
+        result = []
+        paginator = s3.get_paginator('list_objects_v2')
+        for page in paginator.paginate(
+            Bucket=settings.s3_bucket, Prefix=prefix, Delimiter='/'
+        ):
+            result.extend(item['Prefix'] for item in page.get('CommonPrefixes', [])
+                          if not _internal_key(item['Prefix']))
+        return result
+    base = _local_path(prefix)
+    try:
+        mode = base.stat().st_mode
+    except FileNotFoundError:
+        return []
+    if not stat.S_ISDIR(mode):
+        return []
+    return [str(child.relative_to(_DATA_DIR)) + '/'
+            for child in sorted(base.iterdir())
+            if not _internal_path(child) and stat.S_ISDIR(child.stat().st_mode)]
+
+
 def save_json_cas(key: str, data: dict, expected_version: str | None) -> None:
     """Write only if version matches; None means create only if absent.
 
@@ -407,6 +455,8 @@ def save_json_cas(key: str, data: dict, expected_version: str | None) -> None:
                 raise StorageConflict(f'Object changed: {key}')
             _atomic_write(_local_path(key), body)
         return
+    if _internal_key(key):
+        raise ValueError(f'S3 storage name is reserved: {key}')
     from botocore.exceptions import BotoCoreError, ClientError
     condition = {'IfNoneMatch': '*'} if expected_version is None else {'IfMatch': expected_version}
     try:

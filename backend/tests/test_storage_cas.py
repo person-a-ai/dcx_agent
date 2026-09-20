@@ -344,3 +344,183 @@ def test_inflight_temporary_hidden_before_replace(monkeypatch):
     monkeypatch.setattr(os, 'replace', inspect_then_replace)
     s3.save_jsonl('crawl/s/a.jsonl', [{'id': 'new'}])
     assert s3.load_data('crawl/s/') == [{'id': 'new'}]
+
+
+class MemoryS3:
+    """Offline imported objects, with one result per paginator page."""
+    def __init__(self, keys):
+        self.objects = {key: b'{"internal": true}' for key in keys}
+        self.calls = []
+
+    def get_object(self, **kwargs):
+        self.calls.append(('get', kwargs))
+        return {'Body': io.BytesIO(self.objects[kwargs['Key']]), 'ETag': '"v"'}
+
+    def list_objects_v2(self, **kwargs):
+        self.calls.append(('list', kwargs))
+        prefix = kwargs['Prefix']
+        keys = sorted(key for key in self.objects if key.startswith(prefix))
+        if kwargs.get('Delimiter'):
+            prefixes = sorted({prefix + key[len(prefix):].split('/')[0] + '/'
+                               for key in keys if '/' in key[len(prefix):]})
+            return {'CommonPrefixes': [{'Prefix': p} for p in prefixes]}
+        return {'Contents': [{'Key': key} for key in keys]}
+
+    def get_paginator(self, name):
+        assert name == 'list_objects_v2'
+        return self
+
+    def paginate(self, **kwargs):
+        for field, values in self.list_objects_v2(**kwargs).items():
+            for value in values:
+                yield {field: [value]}
+
+    def put_object(self, **kwargs):
+        self.calls.append(('put', kwargs))
+        self.objects[kwargs['Key']] = kwargs['Body']
+
+    def delete_object(self, **kwargs):
+        self.calls.append(('delete', kwargs))
+        self.objects.pop(kwargs['Key'], None)
+
+
+@pytest.fixture
+def memory_s3(monkeypatch):
+    client = MemoryS3(['x/.storage-orphan', 'x/.storage-locks/a.json'])
+    monkeypatch.setattr(s3, '_USE_LOCAL', False)
+    monkeypatch.setattr(s3, 's3', client)
+    return client
+
+
+@pytest.mark.parametrize('reader,key,expected', [
+    ('_s3_load_data', 'x/', []),
+    ('_s3_list_objects', 'x/', []),
+    ('_s3_list_prefixes', 'x/', []),
+    ('load_json_strict', 'x/.storage-orphan', None),
+    ('load_json_versioned', 'x/.storage-orphan', (None, None)),
+    ('list_objects_strict', 'x/', []),
+])
+def test_s3_review_six_exposures(memory_s3, reader, key, expected):
+    actual = getattr(s3, reader)(key)
+    print(f'{reader} -> {actual!r}')
+    assert actual == expected
+
+
+@pytest.mark.parametrize('key,reserved', [
+    ('.storage-root/a.json', True),
+    ('x/.storage-middle/a.json', True),
+    ('x/.storage-orphan', True),
+    ('x/.storage-', True),
+    ('x/ordinary/a.json', False),
+    ('x/a.storage-file.json', False),
+    ('x/.storage/a.json', False),
+    ('x/.Storage-name/a.json', False),
+])
+@pytest.mark.parametrize('operation', [
+    'load_data', 'load_json', 'list_objects', 'list_prefixes',
+    'load_json_strict', 'load_json_versioned', 'list_objects_strict',
+    'list_prefixes_strict', 'save_json', 'save_jsonl', 'delete_object',
+    'save_json_cas',
+])
+def test_reserved_contract_backend_parity(monkeypatch, key, reserved, operation):
+    # Exercise actual import-time public bindings in independent module namespaces.
+    import importlib.util
+    outcomes = []
+    for local in (True, False):
+        client = MemoryS3([key])
+        path = s3._local_path(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(client.objects[key])
+        with monkeypatch.context() as patch:
+            patch.setattr(settings, 'storage', 'local' if local else 's3')
+            patch.setattr(boto3, 'client', lambda *args, **kwargs: client)
+            spec = importlib.util.spec_from_file_location('storage_contract_backend', s3.__file__)
+            backend = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(backend)
+            args = {'save_json': ({},), 'save_jsonl': ([],),
+                    'delete_object': (), 'save_json_cas': ({}, 'stale')}.get(operation, ())
+            if operation == 'save_json_cas' and not reserved:
+                args = ({}, backend.load_json_versioned(key)[1])
+            client.calls.clear()
+            if args or operation == 'delete_object':
+                if reserved:
+                    with pytest.raises(ValueError, match='reserved'):
+                        getattr(backend, operation)(key, *args)
+                    assert path.read_bytes() == b'{"internal": true}'
+                    assert client.calls == []
+                    outcomes.append('rejected')
+                else:
+                    getattr(backend, operation)(key, *args)
+                    outcomes.append('accepted')
+            else:
+                result = getattr(backend, operation)(key)
+                if operation == 'load_json_versioned':
+                    result = result[0]
+                if operation in {'list_prefixes', 'list_prefixes_strict'} and not reserved:
+                    result = getattr(backend, operation)('x/' if key.startswith('x/') else '')
+                outcomes.append(bool(result))
+                if operation not in {'list_prefixes', 'list_prefixes_strict'} or reserved:
+                    assert bool(result) is (not reserved)
+                if reserved:
+                    assert client.calls == []
+    assert outcomes[0] == outcomes[1]
+
+
+@pytest.mark.parametrize('local', [True, False])
+def test_strict_prefix_listing_filters_and_propagates(monkeypatch, local):
+    keys = ['x/.storage-locks/a', 'x/a/one', 'x/b/two', 'x/file']
+    client = MemoryS3(keys)
+    monkeypatch.setattr(s3, '_USE_LOCAL', local)
+    monkeypatch.setattr(s3, 's3', client)
+    for key in keys:
+        path = s3._local_path(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{}')
+    assert s3.list_prefixes_strict('x/') == ['x/a/', 'x/b/']
+    assert s3.list_prefixes_strict('missing/') == []
+    assert s3.list_prefixes_strict('x/.storage-locks/') == []
+    assert s3.list_prefixes_strict('x/file') == []
+    def denied(*args, **kwargs):
+        raise PermissionError('denied')
+    if local:
+        monkeypatch.setattr(Path, 'iterdir', denied)
+    else:
+        def late_failure(**kwargs):
+            yield {'CommonPrefixes': [{'Prefix': 'x/a/'}]}
+            denied()
+        monkeypatch.setattr(client, 'paginate', late_failure)
+    with pytest.raises(PermissionError, match='denied'):
+        s3.list_prefixes_strict('x/')
+
+
+@pytest.mark.parametrize('reader', [
+    '_s3_load_data', '_s3_list_objects', '_s3_list_prefixes',
+    'list_objects_strict', 'list_prefixes_strict',
+])
+def test_s3_mixed_listing_hides_internal_components(memory_s3, reader):
+    memory_s3.objects.update({
+        'x/visible/a.json': b'{"visible": true}',
+        'x/visible/.storage-nested/a.json': b'{"internal": true}',
+    })
+    expected = {
+        '_s3_load_data': [{'visible': True}],
+        '_s3_list_objects': [{'Key': 'x/visible/a.json'}],
+        'list_objects_strict': [{'Key': 'x/visible/a.json'}],
+        '_s3_list_prefixes': ['x/visible/'],
+        'list_prefixes_strict': ['x/visible/'],
+    }[reader]
+    assert getattr(s3, reader)('x/') == expected
+    assert all(not s3._internal_key(args['Key'])
+               for call, args in memory_s3.calls if call == 'get')
+
+
+def test_s3_strict_prefix_request_pagination(aws):
+    base = {'Bucket': settings.s3_bucket, 'Prefix': 'x/', 'Delimiter': '/'}
+    aws.add_response('list_objects_v2', {
+        'CommonPrefixes': [{'Prefix': 'x/.storage-hidden/'}],
+        'IsTruncated': True, 'NextContinuationToken': 'next',
+    }, base)
+    aws.add_response('list_objects_v2', {
+        'CommonPrefixes': [{'Prefix': 'x/visible/'}], 'IsTruncated': False,
+    }, dict(base, ContinuationToken='next'))
+    assert s3.list_prefixes_strict('x/') == ['x/visible/']

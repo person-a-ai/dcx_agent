@@ -66,10 +66,11 @@ lines and may return partial data; it is not a strict loader.
 
 Local CAS uses a content hash and a per-key cross-process file lock. Locks live
 inside the data root at `.storage-locks/`, so the parent mount need not be writable.
-Every local key component beginning `.storage-` is reserved: local mutations
-reject it, and all local data/JSON reads and object/prefix listings hide it,
-including strict variants and abandoned temporary files. Out-of-band producers
-must obey this reservation too; pre-existing artifacts using it become hidden.
+On both local and S3 backends, every key component beginning `.storage-` is
+reserved: mutations (including CAS and delete) reject it, and all data/JSON reads
+and object/prefix listings hide it, including strict variants such as
+`list_prefixes_strict` and abandoned temporary files. Out-of-band producers must
+obey this reservation too; pre-existing artifacts using it become hidden.
 Temporary writes stay in the destination directory for atomic replacement.
 Existing permission bits are copied with `os.fchmod`, matching `save_records` in
 `scripts/migrate_doc_id.py`; new files retain the temporary file's private mode.
