@@ -3,17 +3,18 @@
 These endpoints assemble supplied CAM/evidence synchronously without external
 calls. If LLM generation is added later, wrap that work with job_manager.
 """
+from app.services.session_config import session_config, reject_overrides
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Depends
 
 from app.services import insight
 
 router = APIRouter(prefix="/api", tags=["insight"])
 
 
-def _call(function, *args):
+def _call(function, *args, **kwargs):
     try:
-        return function(*args)
+        return function(*args, **kwargs)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -35,9 +36,9 @@ def confirm(sid: str, insight_id: str):
     return _call(insight.confirm, sid, insight_id)
 
 
-@router.post("/concept/generate")
+@router.post("/concept/generate", dependencies=[Depends(reject_overrides("lexical_overlap_min"))])
 def generate(req: insight.GenerateRequest):
-    return _call(insight.generate, req)
+    return _call(insight.generate, req, **session_config(req.sid).insight)
 
 
 @router.get("/concept/{sid}/{concept_id}")

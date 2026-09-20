@@ -29,7 +29,7 @@ def draft(package):
 def generate(monkeypatch, package, response=None, **kwargs):
     llm = Mock(return_value=json.dumps(response or draft(package)))
     monkeypatch.setattr(cam, 'call_claude', llm)
-    return cam.describe_cam(package, **kwargs), llm
+    return cam.describe_cam(package, **{'lexical_overlap_min': .4, 'speculation_max': .3, 'satisfaction_min_n': 20, 'prompts': fixture_prompts(), **kwargs}), llm
 
 
 def test_machine_grades_cites_and_all_rows(monkeypatch, golden_evidence):
@@ -82,7 +82,7 @@ def test_t9_all_added_rows_use_scoped_cell_grading(monkeypatch, golden_evidence,
     actual = result['columns'][0][row]
     actual = actual if row == 'sentiment' else actual[0]
     scope = cam._scope(package, package['actions'][0])
-    assert actual == cam.grade_cell({'text': text}, scope)
+    assert actual == cam.grade_cell({'text': text}, scope, lexical_overlap_min=.4)
     assert actual['grade'] == grade
     assert result['grades'][grade] == (5 if grade == 'confirmed' else 1)
     assert result['grades']['ratio_spec'] == (1 / 5 if grade == 'speculated' else 0)
@@ -109,10 +109,10 @@ def test_t9_legacy_keyword_and_numeric_sentiment_are_counted(monkeypatch, golden
 
 def test_scoped_retrieval_and_overlap_boundary():
     scope = [{'doc_id': 'd1', 'quote': 'alpha beta'}]
-    assert cam.grade_cell({'text': 'alpha beta gamma delta epsilon'}, scope)['grade'] == 'confirmed'
-    assert cam.grade_cell({'text': 'alpha gamma delta epsilon'}, scope)['grade'] == 'inferred'
-    assert cam.grade_cell({'text': 'unrelated'}, scope) == {'text': 'unrelated', 'grade': 'speculated', 'cites': []}
-    assert cam.grade_cell({'text': 'alpha beta'}, [])['grade'] == 'speculated'
+    assert cam.grade_cell({'text': 'alpha beta gamma delta epsilon'}, scope, lexical_overlap_min=.4)['grade'] == 'confirmed'
+    assert cam.grade_cell({'text': 'alpha gamma delta epsilon'}, scope, lexical_overlap_min=.4)['grade'] == 'inferred'
+    assert cam.grade_cell({'text': 'unrelated'}, scope, lexical_overlap_min=.4) == {'text': 'unrelated', 'grade': 'speculated', 'cites': []}
+    assert cam.grade_cell({'text': 'alpha beta'}, [], lexical_overlap_min=.4)['grade'] == 'speculated'
 
 
 def test_speculation_preserved_confidence_lowered(monkeypatch, golden_evidence):
@@ -162,7 +162,7 @@ def test_schema_retry_then_stop(monkeypatch, golden_evidence, damage):
     llm = Mock(return_value='broken' if damage == 'json' else json.dumps(response))
     monkeypatch.setattr(cam, 'call_claude', llm)
     with pytest.raises(cam.CamGenerationError):
-        cam.describe_cam(package)
+        cam.describe_cam(package, lexical_overlap_min=.4, speculation_max=.3, satisfaction_min_n=20, prompts=fixture_prompts())
     assert llm.call_count == 2
 
 
@@ -170,7 +170,7 @@ def test_schema_retry_recovers(monkeypatch, golden_evidence):
     package = golden_evidence()
     llm = Mock(side_effect=['broken', json.dumps(draft(package))])
     monkeypatch.setattr(cam, 'call_claude', llm)
-    assert cam.describe_cam(package)['columns']
+    assert cam.describe_cam(package, lexical_overlap_min=.4, speculation_max=.3, satisfaction_min_n=20, prompts=fixture_prompts())['columns']
     assert llm.call_count == 2
 
 
@@ -203,6 +203,8 @@ def client():
 
 
 def test_routes_persist_reopen_without_llm(monkeypatch, golden_evidence):
+    from app.services.registry import start_session
+    start_session('golden-a')
     package = golden_evidence()
     save_json('evidence/golden-a/CL0-P1_20260918_120000.json', package)
     monkeypatch.setattr(cam, 'call_claude', Mock(return_value=json.dumps(draft(package))))
@@ -222,7 +224,7 @@ def test_failed_job_records_gen_fail_and_no_cam(monkeypatch, golden_evidence):
     save_json('evidence/golden-a/CL0-P1_20260918_120000.json', package)
     llm = Mock(return_value='broken')
     monkeypatch.setattr(cam, 'call_claude', llm)
-    cam.run_cam({'sid': 'golden-a', 'persona_id': 'CL0-P1'})
+    cam.run_cam({'sid': 'golden-a', 'persona_id': 'CL0-P1'}, lexical_overlap_min=.4, speculation_max=.3, satisfaction_min_n=20, prompts=fixture_prompts())
     assert llm.call_count == 2
     assert not list_objects('cam/golden-a/')
     stage = load_json('sessions/golden-a/stage_10.json')
@@ -232,7 +234,7 @@ def test_failed_job_records_gen_fail_and_no_cam(monkeypatch, golden_evidence):
 
 def test_t10_odi_formula_and_sample_boundary(monkeypatch, golden_cam):
     source = golden_cam()
-    source['constants'] = {}  # Production default is 20, not the fixture's 6.
+    source['constants'] = {}  # This test explicitly supplies 20, not the fixture's 6.
     for col, n in zip(source['columns'], [20, 19]):
         col['measurements'] = [
             {'doc_id': f"{col['action_id']}-d{i}", 'importance': 8, 'satisfaction': 5}
@@ -241,7 +243,7 @@ def test_t10_odi_formula_and_sample_boundary(monkeypatch, golden_cam):
         col['odi'] = 999  # Recompute aggregates from stored source measurements.
     before = copy.deepcopy(source)
     monkeypatch.setattr(cam, 'call_claude', Mock(side_effect=AssertionError('aggregation must not call LLM')))
-    result = cam.aggregate_opportunities(source)
+    result = cam.aggregate_opportunities(source, satisfaction_min_n=source.get('constants', {}).get('satisfaction_min_n', 20))
     assert source == before
     enough, short = result['columns']
     assert enough['importance'] == 8 and enough['satisfaction'] == 5
@@ -260,7 +262,7 @@ def test_t10_odi_formula_and_sample_boundary(monkeypatch, golden_cam):
 @pytest.mark.parametrize('session', ['a', 'b'])
 def test_t10_golden_cam_aggregates(golden_cam, session):
     source = golden_cam(session=session)
-    result = cam.aggregate_opportunities(source)
+    result = cam.aggregate_opportunities(source, satisfaction_min_n=source.get('constants', {}).get('satisfaction_min_n', 20))
     for expected, actual in zip(source['columns'], result['columns']):
         for key in ('importance', 'satisfaction_n', 'satisfaction', 'odi'):
             assert actual[key] == expected[key]
@@ -275,7 +277,7 @@ def test_t10_satisfaction_above_importance_and_missing_samples(golden_cam):
         for i in range(22)
     ]
     second['measurements'] = [{'doc_id': 'missing-satisfaction', 'importance': 4, 'satisfaction': None}]
-    result = cam.aggregate_opportunities(source)
+    result = cam.aggregate_opportunities(source, satisfaction_min_n=source.get('constants', {}).get('satisfaction_min_n', 20))
     assert result['columns'][0]['odi'] == 3
     assert result['columns'][0]['satisfaction_n'] == 20
     assert result['columns'][1]['importance'] == 4
@@ -283,7 +285,7 @@ def test_t10_satisfaction_above_importance_and_missing_samples(golden_cam):
     assert result['columns'][1]['satisfaction'] is None
     assert result['columns'][1]['odi'] is None
     first['measurements'][0]['satisfaction'] = None
-    assert cam.aggregate_opportunities(source)['columns'][0]['satisfaction'] is None
+    assert cam.aggregate_opportunities(source, satisfaction_min_n=source.get('constants', {}).get('satisfaction_min_n', 20))['columns'][0]['satisfaction'] is None
 
 
 
@@ -292,7 +294,7 @@ def test_t10_rejects_empty_measurements(golden_cam):
     source['columns'][0]['measurements'] = []
     before = copy.deepcopy(source)
     with pytest.raises(ValueError, match='at least one measurement'):
-        cam.aggregate_opportunities(source)
+        cam.aggregate_opportunities(source, satisfaction_min_n=source.get('constants', {}).get('satisfaction_min_n', 20))
     assert source == before
 
 
@@ -302,7 +304,7 @@ def test_t10_rejects_empty_measurements_from_generation(monkeypatch, golden_evid
     response['columns'][0]['measurements'] = []
     source, _ = generate(monkeypatch, package, response)
     with pytest.raises(ValueError, match='at least one measurement'):
-        cam.aggregate_opportunities(source)
+        cam.aggregate_opportunities(source, satisfaction_min_n=source.get('constants', {}).get('satisfaction_min_n', 20))
 
 
 @pytest.mark.parametrize('damage', ['duplicate', 'missing', 'nonfinite', 'bool', 'failed', 'threshold'])
@@ -322,10 +324,13 @@ def test_t10_rejects_invalid_source_without_inventing_values(golden_cam, damage)
     elif damage == 'threshold':
         source['constants']['satisfaction_min_n'] = 0
     with pytest.raises(ValueError):
-        cam.aggregate_opportunities(source)
+        cam.aggregate_opportunities(source, satisfaction_min_n=source.get('constants', {}).get('satisfaction_min_n', 20))
 
 
 def test_t10_route_is_pure_stored_cam_view(monkeypatch, golden_cam):
+    from app.services.registry import registry
+    registry.edit('constants', {'satisfaction_min_n': 6})
+    registry.start_session('golden-a')
     source = golden_cam()
     key = 'cam/golden-a/CL0-P1_20260918_120000.json'
     save_json(key, source)
@@ -341,7 +346,7 @@ def test_t10_route_is_pure_stored_cam_view(monkeypatch, golden_cam):
 
 def test_t10_uses_t9_generated_measurements(monkeypatch, golden_evidence):
     source, llm = generate(monkeypatch, golden_evidence())
-    result = cam.aggregate_opportunities(source)
+    result = cam.aggregate_opportunities(source, satisfaction_min_n=source.get('constants', {}).get('satisfaction_min_n', 20))
     assert llm.call_count == 1
     for col in result['columns']:
         assert col['importance'] == 8
@@ -357,7 +362,7 @@ def test_t10_averages_only_existing_nonnull_satisfaction(golden_cam):
         {'doc_id': 'd2', 'importance': 8, 'satisfaction': 6},
         {'doc_id': 'd3', 'importance': 10, 'satisfaction': None},
     ]
-    result = cam.aggregate_opportunities(source)['columns'][0]
+    result = cam.aggregate_opportunities(source, satisfaction_min_n=source.get('constants', {}).get('satisfaction_min_n', 20))['columns'][0]
     assert result['importance'] == 8
     assert result['satisfaction'] == 4
     assert result['satisfaction_n'] == 2
@@ -369,10 +374,16 @@ def test_t10_persisted_cam_includes_aggregates_for_downstream(monkeypatch, golde
     save_json('evidence/golden-a/CL0-P1_20260918_120000.json', package)
     llm = Mock(return_value=json.dumps(draft(package)))
     monkeypatch.setattr(cam, 'call_claude', llm)
-    cam.run_cam({'sid': 'golden-a', 'persona_id': 'CL0-P1'})
+    cam.run_cam({'sid': 'golden-a', 'persona_id': 'CL0-P1'}, lexical_overlap_min=.4, speculation_max=.3, satisfaction_min_n=20, prompts=fixture_prompts())
     stored = cam.load_latest('cam', 'golden-a', 'CL0-P1')
     assert llm.call_count == 1
-    assert stored == cam.aggregate_opportunities(stored)
+    assert stored == cam.aggregate_opportunities(stored, satisfaction_min_n=20)
     assert stored['columns'][0]['importance'] == 8
     assert stored['columns'][0]['satisfaction_n'] == 7
     assert stored['columns'][0]['odi'] is None
+
+
+def fixture_prompts():
+    from app.services.session_config import Prompts
+    from app.services.registry import _defaults
+    return Prompts(_defaults()["prompts"]["items"])

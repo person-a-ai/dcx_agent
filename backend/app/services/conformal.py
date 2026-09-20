@@ -1,13 +1,12 @@
 """Pure binary split-conformal calculations; class order is irrelevant, relevant.
 
-DEFAULT_ALPHA is provisional (inherited from the v1 review ratio, not measured).
+Alpha must be supplied from the session snapshot.
 The 300–500 calibration target and its population/stratification policy remain
 unresolved. Neither this target nor a confidence cutoff is a coverage guarantee.
 """
 from decimal import Decimal, ROUND_CEILING
 import math
 
-DEFAULT_ALPHA = 0.03
 CALIBRATION_TARGET_RANGE = (300, 500)
 DEFAULT_CALIBRATION_SIZE = CALIBRATION_TARGET_RANGE[0]
 
@@ -24,7 +23,7 @@ def validate_probabilities(probabilities) -> list[float]:
     return values
 
 
-def calibration_requirements(n: int, alpha: float = DEFAULT_ALPHA) -> dict:
+def calibration_requirements(n: int, alpha: float) -> dict:
     validate_alpha(alpha)
     # Decimal avoids spurious ceil increments at integer rank boundaries.
     a = Decimal(str(alpha))
@@ -42,7 +41,7 @@ def calibration_requirements(n: int, alpha: float = DEFAULT_ALPHA) -> dict:
                 action='classify' if sufficient else 'stopped')
 
 
-def calibrate(probabilities, labels, alpha: float = DEFAULT_ALPHA) -> dict:
+def calibrate(probabilities, labels, alpha: float) -> dict:
     """s_i=1-p(y_i|x_i); k=ceil((n+1)(1-alpha)); threshold=s_(k).
 
     This is the inverse empirical CDF at k/n (no interpolation). Equality is

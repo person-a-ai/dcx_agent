@@ -12,6 +12,8 @@ from app.routers.insight import router
 
 @pytest.fixture
 def client():
+    from app.services.registry import start_session
+    start_session('golden-a')
     app = FastAPI()
     app.include_router(router)
     return TestClient(app)
@@ -175,12 +177,12 @@ def test_edge_counter_chain(client, golden_cam, golden_clusters, golden_evidence
 def test_grade_requires_hit_and_overlap_and_scope(monkeypatch):
     evidence = [{"doc_id": "d1", "quote": "one two"}]
     monkeypatch.setattr(insight, "retrieve", lambda sentence, scope: evidence)
-    assert insight.grade_sentence("one three four", evidence)["grade"] == "speculated"
-    assert insight.grade_sentence("one two three four five", evidence)["grade"] == "confirmed"
+    assert insight.grade_sentence("one three four", evidence, lexical_overlap_min=.4)["grade"] == "speculated"
+    assert insight.grade_sentence("one two three four five", evidence, lexical_overlap_min=.4)["grade"] == "confirmed"
     monkeypatch.setattr(insight, "retrieve", lambda sentence, scope: [])
-    assert insight.grade_sentence("one two", evidence)["grade"] == "speculated"
+    assert insight.grade_sentence("one two", evidence, lexical_overlap_min=.4)["grade"] == "speculated"
     monkeypatch.setattr(insight, "retrieve", lambda sentence, scope: [{"doc_id": "foreign", "quote": "one two"}])
-    assert insight.grade_sentence("one two", evidence)["cites"] == []
+    assert insight.grade_sentence("one two", evidence, lexical_overlap_min=.4)["cites"] == []
 
 
 def test_interviews_revision_persists(client, draft, golden_evidence):

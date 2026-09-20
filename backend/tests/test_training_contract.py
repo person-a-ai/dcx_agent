@@ -23,6 +23,8 @@ def store(tmp_path, monkeypatch):
 
 
 def seed(n=45):
+    from app.services.registry import start_session
+    start_session('t5')
     labeled = [dict(doc_id=f'd{i}', body=f'calibration sample text {i}', label=i % 2,
                     reviewed_by='reviewer') for i in range(n)]
     s3.save_json('sessions/t5/session.json', {'labeledData': labeled})
@@ -62,7 +64,7 @@ def test_prediction_sets_boundary_ties_and_empty():
     assert c.prediction_set(.75, .25) == [1]
     assert c.prediction_set(.5, .5) == [0, 1]
     assert c.prediction_set(.5, .2) == []
-    assert c.calibrate([.8] * 40, [1] * 40)['escalate_threshold'] == pytest.approx(.2)
+    assert c.calibrate([.8] * 40, [1] * 40, alpha=.03)['escalate_threshold'] == pytest.approx(.2)
 
 
 @pytest.mark.parametrize('calibration_probability', [.9, .3])
@@ -85,7 +87,7 @@ def test_pending_records_are_only_in_review_queue(
 
     monkeypatch.setattr(training, '_train_sklearn', fit)
     monkeypatch.setattr(training, '_train_tensorflow', fit)
-    training.train_models({'sid': 't5'})
+    training.train_models({'sid': 't5'}, alpha=.03)
     status = training.job_manager.get('train', 't5')
     assert status['status'] == 'done', status
     directory = store / 'classified/t5'
@@ -131,7 +133,7 @@ def test_empty_confirmed_outputs_or_empty_queue(store, monkeypatch, pending_coun
         ['uncertain first document with enough text', 'uncertain second document with enough text'] if pending_count else
         ['positive first document with enough text', 'negative second document with enough text'])]
     s3.save_jsonl('preprocessed/t5/data.jsonl', records)
-    training.train_models({'sid': 't5'})
+    training.train_models({'sid': 't5'}, alpha=.03)
     status = training.job_manager.get('train', 't5')
     assert status['status'] == 'done', status
     directory = store / 'classified/t5'
@@ -150,7 +152,7 @@ def test_empty_confirmed_outputs_or_empty_queue(store, monkeypatch, pending_coun
 
 @pytest.mark.parametrize('n, sufficient', [(0, False), (32, False), (33, True)])
 def test_sample_size_does_not_verify_guarantee_assumptions(n, sufficient):
-    metadata = conformal().calibration_requirements(n)
+    metadata = conformal().calibration_requirements(n, alpha=.03)
     assert metadata['sample_size_sufficient'] is sufficient
     assert metadata['guarantee_assumptions_verified'] is False
     assert 'guarantee_available' not in metadata
@@ -159,7 +161,7 @@ def test_sample_size_does_not_verify_guarantee_assumptions(n, sufficient):
 def test_output_contract_and_disjoint_calibration(store, monkeypatch):
     labeled, records = seed()
     fitted = stub_models(monkeypatch)
-    training.train_models({'sid': 't5'})
+    training.train_models({'sid': 't5'}, alpha=.03)
     status = training.job_manager.get('train', 't5')
     assert status['status'] == 'done', status
     directory = store / 'classified/t5'
@@ -196,7 +198,7 @@ def test_output_contract_and_disjoint_calibration(store, monkeypatch):
 def test_insufficient_calibration_stops_explicitly(store, monkeypatch):
     seed(10)
     fitted = stub_models(monkeypatch)
-    training.train_models({'sid': 't5'})
+    training.train_models({'sid': 't5'}, alpha=.03)
     status = training.job_manager.get('train', 't5')
     assert status['status'] == 'error'
     assert status['calibration']['status'] == 'insufficient'
@@ -214,7 +216,7 @@ def test_insufficient_calibration_stops_explicitly(store, monkeypatch):
 def test_threshold_config_rejected(store, monkeypatch):
     seed()
     fitted = stub_models(monkeypatch)
-    training.train_models({'sid': 't5', 'escalate_threshold': .9})
+    training.train_models({'sid': 't5', 'escalate_threshold': .9}, alpha=.03)
     status = training.job_manager.get('train', 't5')
     assert status['status'] == 'error'
     assert 'escalate_threshold' in status['error']
@@ -238,7 +240,7 @@ def test_missing_doc_id_rejected(store, monkeypatch):
     seed()
     s3.save_jsonl('preprocessed/t5/data.jsonl', [{'body': 'positive'}])
     stub_models(monkeypatch)
-    training.train_models({'sid': 't5'})
+    training.train_models({'sid': 't5'}, alpha=.03)
     assert 'doc_id' in training.job_manager.get('train', 't5')['error']
     assert not list((store / 'classified/t5').glob('*.jsonl'))
 
@@ -295,20 +297,20 @@ def test_backend_selection_and_api_status(store, monkeypatch, use_tf):
 
 def test_small_sample_boundary_and_invalid_probabilities():
     c = conformal()
-    assert c.calibrate([.9] * 32, [1] * 32)['escalate_threshold'] is None
-    assert c.calibrate([.9] * 33, [1] * 33)['escalate_threshold'] == pytest.approx(.1)
-    assert c.calibrate([], [])['calibration']['quantile'] is None
+    assert c.calibrate([.9] * 32, [1] * 32, alpha=.03)['escalate_threshold'] is None
+    assert c.calibrate([.9] * 33, [1] * 33, alpha=.03)['escalate_threshold'] == pytest.approx(.1)
+    assert c.calibrate([], [], alpha=.03)['calibration']['quantile'] is None
     for p in ([float('nan')], [1.1], [-.1]):
         with pytest.raises(ValueError, match='Probabilities'):
-            c.calibrate(p, [1])
+            c.calibrate(p, [1], alpha=.03)
     with pytest.raises(ValueError, match='labels'):
-        c.calibrate([.8], [])
+        c.calibrate([.8], [], alpha=.03)
 
 
 def test_config_alpha_and_calibration_size(store, monkeypatch):
     seed(20)
     stub_models(monkeypatch)
-    training.train_models({'sid': 't5', 'alpha': .1, 'calibration_size': 10})
+    training.train_models({'sid': 't5', 'calibration_size': 10}, alpha=.1)
     status = training.job_manager.get('train', 't5')
     assert status['status'] == 'done', status
     assert status['alpha'] == .1
@@ -332,7 +334,7 @@ def test_human_overrides_model_without_inventing_reviewer(store, monkeypatch):
         return wrapped_predict, scores, models
     monkeypatch.setattr(training, '_train_sklearn', wrapped_fit)
     monkeypatch.setattr(training, '_train_tensorflow', wrapped_fit)
-    training.train_models({'sid': 't5'})
+    training.train_models({'sid': 't5'}, alpha=.03)
     row = next(r for r in s3.load_data('classified/t5/') if r.get('doc_id') == 'd0')
     assert row['decision'] == 'human'
     assert row['label'] == 'irrelevant'
@@ -350,18 +352,17 @@ def test_empty_request_is_validation_error():
     assert TestClient(app).post('/train').status_code == 422
 
 
-@pytest.mark.parametrize('payload, expected_alpha', [
-    ({'alpha': .10}, .10),
-    ({'alpha': .05}, .05),
-    ({}, .03),
-])
-def test_api_passes_alpha_to_service(monkeypatch, payload, expected_alpha):
+@pytest.mark.parametrize('expected_alpha', [.10, .05, .03])
+def test_api_passes_snapshot_alpha_to_service(monkeypatch, expected_alpha):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from app.routers import training as router
 
     received = []
-    monkeypatch.setattr(router, 'train_models', received.append)
+    monkeypatch.setattr(router, 'train_models', lambda config, **values: received.append({**config, **values}))
+    from app.services.registry import registry
+    registry.edit('constants', {'alpha': expected_alpha})
+    registry.start_session('t5b')
     monkeypatch.setattr(router.job_manager, 'set', lambda *args: None)
 
     class InlineThread:
@@ -374,7 +375,7 @@ def test_api_passes_alpha_to_service(monkeypatch, payload, expected_alpha):
     monkeypatch.setattr(router.threading, 'Thread', InlineThread)
     app = FastAPI()
     app.include_router(router.router, prefix='/api')
-    response = TestClient(app).post('/api/train', json={'sid': 't5b', **payload})
+    response = TestClient(app).post('/api/train', json={'sid': 't5b'})
     assert response.status_code == 200
     assert received == [{'sid': 't5b', 'bk': '', 'problemDef': '', 'alpha': expected_alpha}]
 
@@ -394,4 +395,4 @@ def test_api_rejects_invalid_alpha(monkeypatch, alpha):
     app.include_router(router.router, prefix='/api')
     response = TestClient(app).post('/api/train', json={'sid': 't5b', 'alpha': alpha})
     assert response.status_code == 422
-    assert any(error['loc'] == ['body', 'alpha'] for error in response.json()['detail'])
+    assert 'alpha is fixed' in response.json()['detail']

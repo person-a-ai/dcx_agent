@@ -204,7 +204,7 @@ def test_combo_rarity_allows_evidence_package(wired, monkeypatch, fields, expect
             dict(doc_id='d2', dist_centroid=.3, band='edge')]),
         records=records,
         actions=[dict(action_id='A0', context_id='C0', sentence='query')],
-        known_insights=[dict(id='ki1', text='known')])
+        known_insights=[dict(id='ki1', text='known')], alpha_known_penalty=.5, beta_rarity_bonus=.3, coverage_min={'required': 4, 'total': 6})
 
     row, = package['evidence']
     assert row['doc_id'] == 'd2'

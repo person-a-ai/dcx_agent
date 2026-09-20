@@ -1,5 +1,6 @@
 """CAM routes; controller registers this router in main.py."""
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from app.services.session_config import session_config, reject_overrides
+from fastapi import Depends, APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, Field
 
 from app.services import cam
@@ -12,12 +13,13 @@ class CamRequest(BaseModel):
     persona_id: str = Field(pattern=r'^[A-Za-z0-9][A-Za-z0-9_-]*$')
 
 
-@router.post('/describe')
+@router.post('/describe', dependencies=[Depends(reject_overrides('lexical_overlap_min', 'speculation_max', 'satisfaction_min_n'))])
 def describe(req: CamRequest, background_tasks: BackgroundTasks):
+    values = session_config(req.sid).cam
     if cam.get_cam_job(req.sid, req.persona_id).get('status') == 'running':
         raise HTTPException(409, 'CAM generation already running')
     cam.set_cam_job(req.sid, req.persona_id, status='running', progress=0, phase='queued')
-    background_tasks.add_task(cam.run_cam, req.model_dump())
+    background_tasks.add_task(cam.run_cam, req.model_dump(), **values)
     return {'sid': req.sid, 'persona_id': req.persona_id, 'status': 'started'}
 
 
@@ -40,6 +42,6 @@ def get_cam(sid: str, persona_id: str):
 def get_opportunities(sid: str, persona_id: str):
     source = get_cam(sid, persona_id)
     try:
-        return cam.aggregate_opportunities(source)
+        return cam.aggregate_opportunities(source, **session_config(sid).opportunities)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc

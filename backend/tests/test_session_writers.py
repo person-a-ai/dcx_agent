@@ -1,4 +1,5 @@
 """Real routes and local disk CAS; hooks only schedule pre-write interleavings."""
+import argparse
 import ast
 import os
 from pathlib import Path
@@ -118,14 +119,17 @@ def _production_sources(root):
     # Only this test tree is exempt: legacy-session fixtures and deliberate race
     # injection require raw writes. Do not exclude arbitrary directories named
     # "tests" elsewhere; new backend/script/root Python sources must be checked.
-    excluded = {Path('backend/tests'), Path('backend/venv'), Path('backend/.tmp')}
-    paths = list(root.glob('*.py'))
-    for base in ('backend', 'scripts'):
-        for directory, dirs, files in os.walk(root / base):
-            relative = Path(directory).relative_to(root)
-            dirs[:] = [d for d in dirs if d != '__pycache__'
-                       and relative / d not in excluded]
-            paths.extend(Path(directory) / f for f in files if f.endswith('.py'))
+    excluded = {Path('backend/tests')}
+    # Explicit infrastructure/cache names only; do not skip arbitrary hidden
+    # directories, tests, docs, resources, frontend, or new root packages.
+    excluded_names = {'venv', '.venv', 'node_modules', '__pycache__', '.tmp',
+                      '.git', '.pytest_cache', '.mypy_cache', '.ruff_cache'}
+    paths = []
+    for directory, dirs, files in os.walk(root):
+        relative = Path(directory).relative_to(root)
+        dirs[:] = [d for d in dirs if d not in excluded_names
+                   and relative / d not in excluded]
+        paths.extend(Path(directory) / f for f in files if f.endswith('.py'))
     return {p.relative_to(root): ast.parse(p.read_text(encoding='utf-8'), filename=str(p))
             for p in sorted(paths)}
 
@@ -160,6 +164,8 @@ def _module_names(path):
     parts = list(path.with_suffix('').parts)
     if parts[-1] == '__init__':
         parts.pop()
+    if not parts:  # The import root itself is not a named module.
+        return []
     names = ['.'.join(parts)]
     if parts[0] == 'backend':
         names.append('.'.join(parts[1:]))
@@ -191,6 +197,39 @@ def _imports(tree, module, is_package):
                     yield target
 
 
+def _gunicorn_app(tokens):
+    # Parse the deployment options we support, including --name=value, short
+    # forms and flags. Unknown options fail closed instead of guessing which
+    # following token is a value. Gunicorn is not installed in the test venv.
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    for flags in [('-w', '--workers'), ('-k', '--worker-class'), ('-b', '--bind'),
+                  ('-t', '--timeout'), ('--graceful-timeout',),
+                  ('--access-logfile',), ('--error-logfile',), ('--pythonpath',),
+                  ('--chdir',), ('-c', '--config'), ('--threads',),
+                  ('--log-level',), ('--worker-tmp-dir',), ('--keep-alive',),
+                  ('--max-requests',), ('--max-requests-jitter',),
+                  ('-e', '--env'), ('-n', '--name'), ('-p', '--pid')]:
+        parser.add_argument(*flags)
+    for flag in ('--preload', '--reload', '--capture-output', '--daemon'):
+        parser.add_argument(flag, action='store_true')
+    parser.add_argument('application')
+    try:
+        return parser.parse_args(tokens).application
+    except SystemExit:
+        return None
+
+
+def _assert_local_import_collected(root, sources, candidate):
+    # These are the import roots indexed by _module_names. A from-import may
+    # name an attribute, so fail only when a corresponding Python file exists.
+    relative = Path(*candidate.split('.'))
+    for base in (root, root / 'backend'):
+        for path in (base / relative.with_suffix('.py'), base / relative / '__init__.py'):
+            if path.is_file():
+                assert path.relative_to(root) in sources, (
+                    f'미수집 로컬 import: {candidate} ({path.relative_to(root)}); {_RECONNECT}')
+
+
 def _assert_legacy_isolated(root, sources):
     service = (root / 'scripts/systemd/dcx-backend.service').read_text(encoding='utf-8')
     logical_lines = service.replace('\\\n', ' ').splitlines()
@@ -198,7 +237,7 @@ def _assert_legacy_isolated(root, sources):
               for line in logical_lines if line.strip().startswith('ExecStart=')]
     assert (len(starts) == 1 and len(starts[0]) > 1
             and Path(starts[0][0]).name == 'gunicorn'
-            and starts[0][1] == 'app.main:app'), f'운영 진입점 변경: {starts}; {_RECONNECT}'
+            and _gunicorn_app(starts[0][1:]) == 'app.main:app'), f'운영 진입점 변경: {starts}; {_RECONNECT}'
     modules = {name: path for path in sources for name in _module_names(path)}
     assert 'app.main' in modules, f'app.main을 찾을 수 없음; {_RECONNECT}'
     pending = [('app.main', ['app.main'])]
@@ -217,6 +256,7 @@ def _assert_legacy_isolated(root, sources):
         for target in targets:
             for i in range(1, len(target.split('.')) + 1):
                 candidate = '.'.join(target.split('.')[:i])
+                _assert_local_import_collected(root, sources, candidate)
                 if candidate in modules and candidate not in seen:
                     pending.append((candidate, [*chain, candidate]))
 
@@ -278,3 +318,129 @@ def test_isolation_guard_follows_package_initializer():
     sources[Path('backend/app/__init__.py')] = ast.parse('import workflow')
     with pytest.raises(AssertionError, match=_RECONNECT):
         _assert_legacy_isolated(_REPO, sources)
+
+
+@pytest.fixture
+def guard_repo(tmp_path):
+    """Exercise collection on disk without editing concurrently owned sources."""
+    files = {
+        'backend/app/main.py': '',
+        'backend/app/__init__.py': '',
+        'workflow.py': 's3.save_json("sessions/old/session.json", {})',
+        'scripts/systemd/dcx-backend.service': 'ExecStart=gunicorn app.main:app\n',
+    }
+    def write(path, text):
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding='utf-8')
+    for path, text in files.items():
+        write(path, text)
+    return tmp_path, write
+
+
+@pytest.mark.parametrize('pythonpath', [False, True], ids=['ROOT_PACKAGE_TRANSITIVE', 'ROOT_PACKAGE_WITH_PYTHONPATH'])
+def test_root_package_reconnection(guard_repo, pythonpath):
+    root, write = guard_repo
+    write('backend/app/main.py', 'import review_bridge')
+    write('review_bridge/__init__.py', 'import workflow')
+    if pythonpath:
+        write('scripts/systemd/dcx-backend.service',
+              'ExecStart=gunicorn app.main:app --pythonpath /home/ubuntu/dcx_agent\n')
+    with pytest.raises(AssertionError, match='레거시 도달 경로:.*review_bridge.*workflow'):
+        _assert_legacy_isolated(root, _production_sources(root))
+
+
+def test_root_package_writer(guard_repo, monkeypatch):
+    root, write = guard_repo
+    write('review_bridge/__init__.py', 's3.save_json(f"sessions/{sid}/session.json", {})')
+    monkeypatch.setitem(globals(), '_REPO', root)
+    with pytest.raises(AssertionError, match='review_bridge/__init__.py:1: save_json'):
+        test_no_direct_session_body_writes()
+
+
+def test_gunicorn_options_before_app(guard_repo):
+    root, write = guard_repo
+    write('scripts/systemd/dcx-backend.service',
+          'ExecStart=gunicorn --workers 2 app.main:app\n')
+    _assert_legacy_isolated(root, _production_sources(root))
+
+
+@pytest.mark.parametrize('case,path,source,main', [
+    ('SERVICE_WRITE', 'backend/app/services/probe.py', 's3.save_json("sessions/x/session.json", {})', ''),
+    ('ROOT_WRITE', 'probe.py', 's3.save_json("sessions/x/session.json", {})', ''),
+    ('SCRIPTS_WRITE', 'scripts/probe.py', 's3.save_json("sessions/x/session.json", {})', ''),
+    ('DELETE', 'backend/app/services/probe.py', 's3.delete_object("sessions/x/session.json")', ''),
+    ('DIRECT_IMPORT', 'backend/app/main.py', 'import workflow', 'import workflow'),
+    ('TRANSITIVE_IMPORT', 'backend/app/services/probe.py', 'import workflow', 'from app.services import probe'),
+    ('ENTRYPOINT_WORKFLOW', 'scripts/systemd/dcx-backend.service', 'ExecStart=gunicorn workflow:app\n', ''),
+], ids=lambda value: value if value.isupper() else None)
+def test_round_one_regressions(guard_repo, monkeypatch, case, path, source, main):
+    root, write = guard_repo
+    write('backend/app/main.py', main)
+    write(path, source)
+    monkeypatch.setitem(globals(), '_REPO', root)
+    message = '직접 본문 쓰기' if case.endswith('WRITE') or case == 'DELETE' else _RECONNECT
+    with pytest.raises(AssertionError, match=message):
+        test_no_direct_session_body_writes()
+
+
+@pytest.mark.parametrize('path', ['backend/tests/probe.py', 'review_bridge/__init__.py'])
+def test_uncollected_local_import_fails(guard_repo, path):
+    root, write = guard_repo
+    module = 'backend.tests.probe' if path.startswith('backend') else 'review_bridge'
+    write('backend/app/main.py', f'import {module}')
+    write(path, '')
+    sources = _production_sources(root)
+    sources.pop(Path(path), None)  # Also simulate a future collector regression.
+    with pytest.raises(AssertionError, match='미수집 로컬 import:'):
+        _assert_legacy_isolated(root, sources)
+
+
+def test_collection_scope(guard_repo):
+    root, write = guard_repo
+    included = ['__init__.py', 'new_package/__init__.py', 'new_package/nested/writer.py',
+                'namespace/bridge.py', 'docs/example.py', 'frontend/tool.py',
+                'resources/tests/fixture.py', '.local/utility.py', 'scripts/tests/tool.py']
+    excluded = ['backend/tests/fixture.py', 'venv/lib/tool.py', '.venv/lib/tool.py',
+                'frontend/node_modules/pkg/tool.py', 'new_package/__pycache__/tool.py',
+                '.tmp/probe.py', 'backend/.tmp/probe.py', 'backend/venv/tool.py']
+    for path in included + excluded:
+        write(path, 'this is invalid python' if path in excluded else '')
+    sources = _production_sources(root)
+    assert all(Path(path) in sources for path in included)
+    assert all(Path(path) not in sources for path in excluded)
+    _assert_legacy_isolated(root, sources)
+
+
+def test_namespace_package_reconnection(guard_repo):
+    root, write = guard_repo
+    write('backend/app/main.py', 'from review_namespace import bridge')
+    write('review_namespace/bridge.py', 'import workflow')
+    with pytest.raises(AssertionError, match='레거시 도달 경로:'):
+        _assert_legacy_isolated(root, _production_sources(root))
+
+
+@pytest.mark.parametrize('command', [
+    'gunicorn --workers=2 --preload app.main:app',
+    'gunicorn -w2 app.main:app --bind 127.0.0.1:8000',
+    'gunicorn --pythonpath /home/ubuntu/dcx_agent --workers 2 app.main:app',
+    'gunicorn \\\n --workers 2 \\\n app.main:app',
+])
+def test_gunicorn_supported_syntax(guard_repo, command):
+    root, write = guard_repo
+    write('scripts/systemd/dcx-backend.service',
+          '# ExecStart=gunicorn workflow:app\nExecStart=' + command + '\n')
+    _assert_legacy_isolated(root, _production_sources(root))
+
+
+@pytest.mark.parametrize('command', [
+    'gunicorn --workers 2 workflow:app',
+    'gunicorn --unknown app.main:app',
+    'gunicorn --workers',
+    'gunicorn app.main:app workflow:app',
+])
+def test_gunicorn_invalid_or_changed_entrypoint(guard_repo, command):
+    root, write = guard_repo
+    write('scripts/systemd/dcx-backend.service', 'ExecStart=' + command + '\n')
+    with pytest.raises(AssertionError, match='운영 진입점 변경:'):
+        _assert_legacy_isolated(root, _production_sources(root))

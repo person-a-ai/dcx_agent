@@ -156,7 +156,6 @@ class GenerateRequest(BaseModel):
     evidence_packages: list[EvidencePackage] = Field(min_length=1)
     interviews: list[Interview] = Field(default_factory=list)
     cx_4d: CX4D | None = None
-    lexical_overlap_min: float = Field(default=.40, ge=0, le=1, allow_inf_nan=False)
 
 
 def _identifier(value):
@@ -280,7 +279,7 @@ def retrieve(sentence: str, evidence: list[dict]) -> list[dict]:
     return [row for row in evidence if tokens & _tokens(row["quote"])]
 
 
-def grade_sentence(sentence: str, evidence: list[dict], lexical_overlap_min=.40) -> dict:
+def grade_sentence(sentence: str, evidence: list[dict], lexical_overlap_min) -> dict:
     tokens = _tokens(sentence)
     allowed = {row["doc_id"]: row for row in evidence}
     cites = []
@@ -339,7 +338,7 @@ def _interview_summary(data):
     data["revision_required"] = bool(data["revision_requests"])
 
 
-def generate(req: GenerateRequest) -> dict:
+def generate(req: GenerateRequest, *, lexical_overlap_min) -> dict:
     parent = get_artifact("insights", req.sid, req.from_insight)
     sources = deepcopy(parent["action_sources"])
     scoped = _scoped_evidence(req, sources)
@@ -356,7 +355,7 @@ def generate(req: GenerateRequest) -> dict:
         for sentence in re.split(r"(?<=[.!?。！？])(?!(?<=\d\.)\d)\s*|\n+", item.text):
             if sentence.strip():
                 experience.append({**grade_sentence(sentence.strip(), scoped[item.from_action],
-                                                     req.lexical_overlap_min),
+                                                     lexical_overlap_min),
                                    "from_action": item.from_action})
     for action_id, source in sources.items():
         source["evidence"] = scoped[action_id]
@@ -365,7 +364,7 @@ def generate(req: GenerateRequest) -> dict:
             "service_bullets": bullets, "experience": experience, "action_sources": sources,
             "interviews": [item.model_dump() for item in req.interviews],
             "cx_4d": req.cx_4d.model_dump() if req.cx_4d is not None else None,
-            "lexical_overlap_min": req.lexical_overlap_min}
+            "lexical_overlap_min": lexical_overlap_min}
     _interview_summary(data)
     return _save("concepts", data)
 

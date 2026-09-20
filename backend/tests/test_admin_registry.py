@@ -152,6 +152,8 @@ def test_externalized_prompts_equal_source_strings(populated):
         context.update(problem_def='러닝 {경험}', pipeline_ctx='단계 10', persona_info='페르소나',
                        cluster_info='클러스터', cluster_samples='샘플',
                        req=SimpleNamespace(bk='워치', category='감각', problemDef='운동'))
+    from app.services.session_config import Prompts
+    context['prompts'] = Prompts(entries)
     seen = set()
     for entry in entries.values():
         tree = ast.parse((root / entry['source']).read_text())
@@ -160,7 +162,7 @@ def test_externalized_prompts_equal_source_strings(populated):
         original = eval(compile(ast.Expression(node.value), '<checked-in-prompt>', 'eval'), context)
         bindings = {key: eval(expr, context) for key, expr in entry['bindings'].items()}
         assert entry['template'].format_map(bindings) == original
-        assert entry['runtime_wired'] is False
+        assert entry['runtime_wired'] == (entry['source'] == 'app/services/cam.py')
         seen.add((entry['source'], entry['line']))
     # Discover all prompt assignments independently so omissions fail too.
     discovered = set()
@@ -176,7 +178,7 @@ def test_externalized_prompts_equal_source_strings(populated):
 def test_inline_fstrings_read_only(client):
     items = client.get('/api/admin/prompts').json()['items']
     readonly = {k: v for k, v in items.items() if v['read_only']}
-    assert len(readonly) == 7
+    assert len(readonly) == 8
     for name, item in readonly.items():
         assert client.put('/api/admin/prompts', json={
             'updates': {name: item['template'] + 'changed'}}).status_code == 422

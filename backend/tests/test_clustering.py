@@ -29,7 +29,7 @@ def service(monkeypatch):
 def execute(service, records, local_data_dir, **config):
     sid = "test-clustering"
     s3.save_jsonl(f"classified/{sid}/relevant_20260918_120000.jsonl", records)
-    service.run_clustering({"sid": sid, **config})
+    service.run_clustering({"sid": sid, **config}, k_scan_range={'min': 3, 'max': 14}, edge_percentile=90)
     job = job_manager.get("cluster", sid)
     assert job["status"] == "done", job
     paths = sorted((local_data_dir / "clusters" / sid).glob("result_*.json"))
@@ -152,7 +152,7 @@ def test_invalid_input_reports_error_without_partial_result(service, golden_clas
     else:
         config["num_clusters"] = 15
     s3.save_jsonl("classified/invalid/relevant_20260918_120000.jsonl", records)
-    service.run_clustering(config)
+    service.run_clustering(config, k_scan_range={'min': 3, 'max': 14}, edge_percentile=90)
     assert job_manager.get("cluster", "invalid")["status"] == "error"
     assert not list(local_data_dir.glob("clusters/invalid/result_*.json"))
 
@@ -216,7 +216,7 @@ def test_storage_error_does_not_report_done(service, golden_classified, monkeypa
     def fail(*args):
         raise OSError("storage unavailable")
     monkeypatch.setattr(s3, "save_json", fail)
-    service.run_clustering({"sid": "save-failure"})
+    service.run_clustering({"sid": "save-failure"}, k_scan_range={'min': 3, 'max': 14}, edge_percentile=90)
     job = job_manager.get("cluster", "save-failure")
     assert job["status"] == "error"
     assert job["phase"] == "saving"

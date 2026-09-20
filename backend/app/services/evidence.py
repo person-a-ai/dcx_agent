@@ -9,9 +9,6 @@ from app.services import pinecone_svc, s3
 
 logger = logging.getLogger(__name__)
 DIMENSIONS = ('Sense', 'Feel', 'Think', 'Act', 'Relate', 'Outcome')
-alpha_known_penalty = 0.50
-beta_rarity_bonus = 0.30
-coverage_min = 4 / 6
 FILTER_KEYS = ('cluster_id', 'persona_id', 'context_id')
 
 
@@ -19,7 +16,7 @@ class RetrievalUnavailable(RuntimeError):
     """No trustworthy retrieval result; callers must not return empty success."""
 
 
-def quality_score(relevance, known, rarity, has_known):
+def quality_score(relevance, known, rarity, has_known, *, alpha_known_penalty, beta_rarity_bonus):
     """Use the golden/detail-contract multiplicative adjustment, without clamping.
 
     Scaling both adjustments by relevance keeps irrelevant material from receiving
@@ -86,7 +83,7 @@ def _rank(rows, sort_by):
 
 
 def build_package(*, sid, persona, cluster, records, actions, known_insights,
-                  sort_by='quality', query=None):
+                  alpha_known_penalty, beta_rarity_bonus, coverage_min, sort_by='quality', query=None):
     """Build from v2 persona, 07 membership, 06 text, and scoped T4 hits.
 
     T4 hits supply max_sim_to_known and combo_rarity (not the 06 classifier
@@ -134,7 +131,8 @@ def build_package(*, sid, persona, cluster, records, actions, known_insights,
                        persona_id=persona['persona_id'], context_id=action['context_id'],
                        action_id=action['action_id'], role=role, relevance=relevance,
                        known=known, max_sim_to_known=known, rarity=rarity, combo_rarity=rarity,
-                       quality=quality_score(relevance, known, rarity, bool(known_insights)),
+                       quality=quality_score(relevance, known, rarity, bool(known_insights),
+                                             alpha_known_penalty=alpha_known_penalty, beta_rarity_bonus=beta_rarity_bonus),
                        dims=list(dict.fromkeys(dims)), band=members[doc_id]['band'], source='auto')
             # Repeated hits refresh dimensions but never duplicate ranks or citations.
             if doc_id in merged:
@@ -149,10 +147,10 @@ def build_package(*, sid, persona, cluster, records, actions, known_insights,
                        context_id=action['context_id'])
         merge(scoped_search(sid, query or action['sentence'], filters))
     dims = {d for row in merged.values() for d in row['dims']}
-    if len(dims) / len(DIMENSIONS) < coverage_min:
+    if len(dims) / len(DIMENSIONS) < coverage_min['required'] / coverage_min['total']:
         merge(supplement_search(sid, persona, actions, sorted(set(DIMENSIONS) - dims)))
         dims = {d for row in merged.values() for d in row['dims']}
-        if len(dims) / len(DIMENSIONS) < coverage_min:
+        if len(dims) / len(DIMENSIONS) < coverage_min['required'] / coverage_min['total']:
             warnings.append('COVERAGE_BELOW_MIN')
     for action in actions:
         action['doc_ids'] = sorted(r['doc_id'] for r in merged.values() if r['action_id'] == action['action_id'])
@@ -160,7 +158,7 @@ def build_package(*, sid, persona, cluster, records, actions, known_insights,
     return dict(sid=sid, timestamp=datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S_%f'),
                 persona_id=persona['persona_id'], cluster_id=persona['cluster_id'], actions=actions,
                 centroid_sentence=centroid, evidence=_rank(list(merged.values()), sort_by),
-                coverage={'dims': sorted(dims), 'min': math.ceil(coverage_min * len(DIMENSIONS))},
+                coverage={'dims': sorted(dims), 'min': coverage_min['required']},
                 warnings=warnings)
 
 
@@ -234,7 +232,7 @@ def load_inputs(sid, persona_id):
                 known_insights=session.get('known_insights', []))
 
 
-def collect(sid, persona_id):
+def collect(sid, persona_id, *, alpha_known_penalty, beta_rarity_bonus, coverage_min):
     inputs = load_inputs(sid, persona_id)
     actions = derive_actions(inputs['persona'], inputs['cluster'], inputs['records'])
     mappings = [dict(doc_id=doc_id, cluster_id=inputs['persona']['cluster_id'],
@@ -244,7 +242,8 @@ def collect(sid, persona_id):
         pinecone_svc.update_context_mappings(sid, mappings)
     except Exception as exc:
         raise RetrievalUnavailable('Evidence mapping sync unavailable; STEP 05 재실행 필요') from exc
-    result = build_package(**inputs, actions=actions)
+    result = build_package(**inputs, actions=actions, alpha_known_penalty=alpha_known_penalty,
+                           beta_rarity_bonus=beta_rarity_bonus, coverage_min=coverage_min)
     key = f"evidence/{sid}/{persona_id}_{result['timestamp']}.json"
     s3.save_json(key, result)
     return key
@@ -256,7 +255,7 @@ def get_package(sid, persona_id, sort_by='quality'):
     return package
 
 
-def search(sid, query, filters, sort_by='quality'):
+def search(sid, query, filters, sort_by='quality', *, alpha_known_penalty, beta_rarity_bonus, coverage_min):
     inputs = load_inputs(sid, filters['persona_id'])
     if inputs['persona']['cluster_id'] != filters['cluster_id']:
         raise ValueError('Cluster does not match persona')
@@ -264,18 +263,20 @@ def search(sid, query, filters, sort_by='quality'):
     actions = [a for a in package['actions'] if a['context_id'] == filters['context_id']]
     if not actions:
         raise ValueError('Context does not belong to persona')
-    return build_package(**inputs, actions=actions, sort_by=sort_by, query=query)
+    return build_package(**inputs, actions=actions, sort_by=sort_by, query=query,
+                         alpha_known_penalty=alpha_known_penalty, beta_rarity_bonus=beta_rarity_bonus, coverage_min=coverage_min)
 
 
 def job_key(sid, persona_id):
     return f'evidence:{sid}:{persona_id}'
 
 
-def run_collect(sid, persona_id):
+def run_collect(sid, persona_id, *, alpha_known_penalty, beta_rarity_bonus, coverage_min):
     key = job_key(sid, persona_id)
     try:
         job_manager.update('persona', key, phase='collect', progress=10)
-        artifact = collect(sid, persona_id)
+        artifact = collect(sid, persona_id, alpha_known_penalty=alpha_known_penalty,
+                           beta_rarity_bonus=beta_rarity_bonus, coverage_min=coverage_min)
         job_manager.update('persona', key, status='done', progress=100, phase='done', key=artifact)
     except Exception as exc:
         logger.exception('Evidence collection failed')

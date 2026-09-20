@@ -1,5 +1,6 @@
+from app.services.session_config import session_config, reject_overrides
 import threading
-from fastapi import APIRouter
+from fastapi import Depends, APIRouter
 
 from app.services.clustering import (
     run_clustering, refine_clusters, load_latest_result, result_status,
@@ -11,12 +12,13 @@ from app.models.schemas import ClusterRequest, ClusterRefineRequest
 router = APIRouter()
 
 
-@router.post("/cluster")
+@router.post("/cluster", dependencies=[Depends(reject_overrides('k_scan_range', 'edge_percentile'))])
 def start_cluster(req: ClusterRequest):
     sid = req.sid
     config = req.model_dump()
+    values = session_config(sid).clustering
     job_manager.set("cluster", sid, {"status": "running", "phase": "init", "progress": 0})
-    threading.Thread(target=lambda: run_clustering(config), daemon=True).start()
+    threading.Thread(target=lambda: run_clustering(config, **values), daemon=True).start()
     return {"sid": sid, "status": "started"}
 
 

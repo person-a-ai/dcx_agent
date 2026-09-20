@@ -116,18 +116,19 @@ def _dominant_constraint(records: list[dict]) -> tuple[str, dict]:
                        "share": 0.0, "method": "observed_metadata_mode"}
 
 
-def _build_result(records: list[dict], sid: str, config: dict) -> dict:
+def _build_result(records: list[dict], sid: str, config: dict, *, k_scan_range, edge_percentile) -> dict:
     matrix = _validate(records)
+    scan = range(k_scan_range["min"], k_scan_range["max"] + 1)
     requested = config.get("num_clusters", 0)
-    if type(requested) is not int or requested not in (0, *range(3, 15)):
-        raise ValueError("num_clusters must be 0 (auto) or an integer in 3..14")
+    if type(requested) is not int or requested not in (0, *scan):
+        raise ValueError(f"num_clusters must be 0 (auto) or an integer in {scan.start}..{scan.stop - 1}")
     top_n = config.get("top_n", 10)
     if type(top_n) is not int or top_n < 1:
         raise ValueError("top_n must be a positive integer")
     job_manager.update("cluster", sid, phase="k_scan", progress=10)
     unique_count = len(np.unique(matrix, axis=0))
     candidates, curve, unavailable = {}, [], []
-    for k in range(3, 15):
+    for k in scan:
         if k >= len(records) or k > unique_count:
             unavailable.append({"k": k, "reason": "requires k < document_count and k <= distinct_vectors"})
             continue
@@ -140,9 +141,9 @@ def _build_result(records: list[dict], sid: str, config: dict) -> dict:
             raise ValueError("Nonfinite silhouette; check embedding magnitudes")
         candidates[k] = labels
         curve.append([k, score])
-        job_manager.update("cluster", sid, progress=10 + (k - 2) * 4)
+        job_manager.update("cluster", sid, progress=10 + int(48 * (k - scan.start + 1) / len(scan)))
     if not curve:
-        raise ValueError("No valid k in 3..14 for these embeddings")
+        raise ValueError(f"No valid k in {scan.start}..{scan.stop - 1} for these embeddings")
     if requested and requested not in candidates:
         raise ValueError("Requested num_clusters cannot be scored on these embeddings")
     selected = requested or max(curve, key=lambda pair: (pair[1], -pair[0]))[0]
@@ -158,7 +159,7 @@ def _build_result(records: list[dict], sid: str, config: dict) -> dict:
     for number, (positions, group, keywords) in enumerate(zip(indices, groups, terms)):
         centroid = matrix[positions].mean(axis=0)
         distances = np.linalg.norm(matrix[positions] - centroid, axis=1)
-        p50, p90 = np.percentile(distances, [50, 90], method="linear")
+        p50, p90 = np.percentile(distances, [50, edge_percentile], method="linear")
         documents = [{**record, "cluster_id": f"CL{number}", "dist_centroid": float(distance),
                       "band": "core" if distance <= p50 else "fringe" if distance <= p90 else "edge"}
                      for record, distance in zip(group, distances)]
@@ -194,7 +195,7 @@ def _build_result(records: list[dict], sid: str, config: dict) -> dict:
     }
 
 
-def run_clustering(config: dict) -> None:
+def run_clustering(config: dict, *, k_scan_range, edge_percentile) -> None:
     """Persist a complete snapshot; errors remain visible through job_manager."""
     sid = config.get("sid", "s0")
     job_manager.set("cluster", sid, {"status": "running", "phase": "loading", "progress": 0})
@@ -202,7 +203,8 @@ def run_clustering(config: dict) -> None:
         input_key = _latest_key(f"classified/{sid}/", "relevant_", ".jsonl")
         if input_key is None:
             raise ValueError("No STEP 06 relevant snapshot; run classification first")
-        result = _build_result(_load_records(input_key), sid, config)
+        result = _build_result(_load_records(input_key), sid, config,
+                               k_scan_range=k_scan_range, edge_percentile=edge_percentile)
         result["input_key"] = input_key
         # Reject NaN/Infinity anywhere, including copied metadata, before storage.
         json.dumps(result, allow_nan=False)

@@ -4,7 +4,7 @@ from datetime import datetime
 
 from app.services.s3 import load_data, load_json, save_jsonl, save_json
 from app.services.conformal import (
-    DEFAULT_ALPHA, DEFAULT_CALIBRATION_SIZE, CALIBRATION_TARGET_RANGE,
+    DEFAULT_CALIBRATION_SIZE, CALIBRATION_TARGET_RANGE,
     calibrate, calibration_requirements, prediction_set, validate_probabilities,
 )
 from app.utils.text import get_text
@@ -30,10 +30,10 @@ def _validate_ids(records: list[dict]) -> None:
         raise ValueError("Duplicate doc_id; resolve records before training")
 
 
-def train_models(config: dict) -> None:
+def train_models(config: dict, *, alpha) -> None:
     """Train existing three-model ensemble on a disjoint proper-training set.
 
-    config.alpha defaults to provisional 0.03. config.calibration_size defaults
+    alpha is supplied from the session snapshot. config.calibration_size defaults
     to the documented target's lower bound (300), capped to leave five training
     samples. Stable doc_id hashing is a reproducible, label-blind split, NOT a
     resolution of the still-open population sampling/stratification policy.
@@ -44,7 +44,8 @@ def train_models(config: dict) -> None:
     try:
         if "escalate_threshold" in config:
             raise ValueError("escalate_threshold is derived from alpha, never configurable")
-        alpha = config.get("alpha", DEFAULT_ALPHA)
+        if "alpha" in config:
+            raise ValueError("alpha is fixed by the session snapshot")
         calibration_requirements(0, alpha)
         size = config.get("calibration_size", DEFAULT_CALIBRATION_SIZE)
         if isinstance(size, bool) or not isinstance(size, int) or size < 1:

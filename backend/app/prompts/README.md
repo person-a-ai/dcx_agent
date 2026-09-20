@@ -1,12 +1,17 @@
-# Registry prompt sources (T12a)
+# Registry prompt sources and consumption (T12a / T12b)
 
 `initial.json` contains the initial prompt set. The five inspected modules contain
 10 prompt assignments/fragments: keywords 3, chat 2, text 3 and CAM 2.
 `services/claude.py` is only the transport wrapper; it has no prompt text.
-The existing call sites remain untouched. `runtime_wired: false` exposes this
-explicitly. The seven inline f-strings are `read_only: true` until T12b converts
-their callers. CAM and the static classification suffix can be edited in the
-registry, but these edits do not affect the existing call sites yet.
+CAM's `cam.describe` and `cam.retry` now render the pinned templates through
+`SessionConfig.prompts`. The other eight fragments remain inline: `keywords.initial`,
+`keywords.expand`, `keywords.suggest`, `chat.pipeline`, `chat.insight`, `text.classify`,
+`text.item`, and `text.answer`. Their initial metadata is read-only / not wired.
+This is a **partial prompt migration (2/10)**; keyword/chat/text requests do not yet
+consume session prompt snapshots. `SuggestWordsRequest` currently has no SID.
+No persisted registry or snapshot is rewritten: older stored metadata can still
+say CAM is not wired, or permit editing `text.answer`; that suffix remains unused
+by its inline caller. The seven unmigrated f-strings were already read-only in T12a.
 
 Templates use Python `str.format_map`, with literal braces escaped. `bindings`
 documents source expressions for T12b and the parity test; production must never
@@ -32,13 +37,40 @@ inputs. These are fragments: `text.item` repeats for each batch item and
   It writes `sessions/{sid}/registry.json`, including the complete prompt set,
   constants, their metadata, versions and UTC creation time. Repeated starts
   preserve an existing snapshot. Existing session artifacts without a readable
-  snapshot prevent initialization. `sessions.py` integration is deferred to the
-  controller/T12b; the current application does not automatically pin sessions.
+  snapshot prevent initialization. The session save path already pins new sessions.
 - `registry.for_session(sid)` returns recursively immutable mappings/tuples.
   No lazy initialization, overwrite or public snapshot mutation API exists.
-- The integration test's non-admin analysis endpoint consumes this API and passes
-  `lexical_overlap_min` into the existing `cam.grade_cell` implementation. An
-  admin edit changes the next session's grade while preserving the old one.
+- `services/session_config.py:session_config(sid)` is the sole runtime consumption
+  boundary (admin inspection remains separate). Routers capture immutable values
+  before scheduling jobs; services take required values and never look up a SID.
+  Missing arguments raise TypeError; no module constant defaults remain.
+- Missing/unreadable legacy snapshots return HTTP 409 for training, clustering,
+  evidence collect/search, CAM generation/opportunity recomputation, and concept
+  generation. Existing artifact/status reads remain available. Recomputing from
+  today's settings would misrepresent an absent historical pin, so users must
+  start a new session; no snapshot is synthesized or written here.
+- Body/query overrides of the constants used by each compute endpoint return 422.
+  Training also retains its existing rejection of derived `escalate_threshold`.
+
+| Constant | Consumer |
+|---|---|
+| alpha | training → conformal calibration |
+| k_scan_range | clustering request check and inclusive k scan |
+| edge_percentile | clustering band boundary |
+| combo_rarity_threshold | **Unused**: no rule currently consumes this value |
+| alpha_known_penalty | evidence quality |
+| beta_rarity_bonus | evidence quality |
+| coverage_min | evidence supplementation and coverage warning |
+| lexical_overlap_min | CAM and concept experience grading |
+| speculation_max | CAM confidence adjustment |
+| satisfaction_min_n | CAM recorded constants and opportunity aggregation |
+
+CAM outputs continue recording all three used constants. The opportunity endpoint
+uses the session's value, never a fallback from a missing artifact constant.
+Clustering retains the response field `band_thresholds.p90` for compatibility; its
+value now means the configured edge percentile (not necessarily literal P90).
+Existing validation still requires four documents and positive CAM overlap; the
+registry's broader ranges (k minimum 2 / overlap 0) are not reconciled in this task.
 
 ## Constant representation and constraints
 

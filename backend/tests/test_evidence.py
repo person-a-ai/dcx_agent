@@ -30,13 +30,15 @@ def retrieval(monkeypatch, golden_evidence):
 
 @pytest.fixture
 def client():
+    from app.services.registry import start_session
+    start_session('golden-a')
     app = FastAPI()
     app.include_router(router)
     return TestClient(app)
 
 
 def test_golden_scores_ranks_and_centroid(inputs, retrieval, golden_evidence):
-    result = evidence.build_package(**inputs)
+    result = evidence.build_package(**inputs, alpha_known_penalty=.5, beta_rarity_bonus=.3, coverage_min={'required': 4, 'total': 6})
     expected = golden_evidence()
     for field in ('centroid_sentence', 'coverage', 'actions', 'warnings'):
         assert result[field] == expected[field]
@@ -53,7 +55,7 @@ def test_golden_scores_ranks_and_centroid(inputs, retrieval, golden_evidence):
 
 def test_empty_known_disables_both_adjustments(inputs, retrieval, caplog):
     inputs['known_insights'] = []
-    result = evidence.build_package(**inputs)
+    result = evidence.build_package(**inputs, alpha_known_penalty=.5, beta_rarity_bonus=.3, coverage_min={'required': 4, 'total': 6})
     assert result['warnings'] == ['KNOWN_INSIGHTS_EMPTY']
     assert 'KNOWN_INSIGHTS_EMPTY' in caplog.text
     assert any(r['rarity'] > 0 for r in result['evidence'])
@@ -68,7 +70,7 @@ def test_centroid_text_duplicate_and_action_membership(inputs, monkeypatch, gold
     inputs['actions'][0]['doc_ids'].append(centroid['doc_id'])
     monkeypatch.setattr(pinecone_svc, 'search_similar', lambda *a, **kw: [
         r for r in rows if r['context_id'] == kw['filters']['context_id']])
-    result = evidence.build_package(**inputs)
+    result = evidence.build_package(**inputs, alpha_known_penalty=.5, beta_rarity_bonus=.3, coverage_min={'required': 4, 'total': 6})
     assert all(r['quote'] != centroid['text'] for r in result['evidence'])
     assert all(centroid['doc_id'] not in a['doc_ids'] for a in result['actions'])
 
@@ -82,7 +84,7 @@ def test_coverage_boundary(inputs, monkeypatch, golden_evidence, count, expected
         r for r in rows if r['context_id'] == kw['filters']['context_id']])
     supplement = Mock(return_value=golden_evidence()['evidence'])
     monkeypatch.setattr(evidence, 'supplement_search', supplement)
-    result = evidence.build_package(**inputs)
+    result = evidence.build_package(**inputs, alpha_known_penalty=.5, beta_rarity_bonus=.3, coverage_min={'required': 4, 'total': 6})
     assert supplement.call_count == expected_calls
     if expected_calls:
         assert len(result['coverage']['dims']) == 6
@@ -138,7 +140,7 @@ def test_collect_syncs_derived_document_contexts_before_search(inputs, monkeypat
 
     monkeypatch.setattr(pinecone_svc, 'update_context_mappings', update)
     monkeypatch.setattr(pinecone_svc, 'search_similar', search)
-    key = evidence.collect(source['sid'], source['persona']['persona_id'])
+    key = evidence.collect(source['sid'], source['persona']['persona_id'], alpha_known_penalty=.5, beta_rarity_bonus=.3, coverage_min={'required': 4, 'total': 6})
     assert events[0] == ('update', expected), 'Document-context mapping must be synced before search'
     assert [kind for kind, _ in events] == ['update'] + ['search'] * len(actions)
     stored = s3.load_json(key)
@@ -161,7 +163,7 @@ def test_collect_mapping_failure_prevents_search_and_save(inputs, monkeypatch, i
     monkeypatch.setattr(pinecone_svc, 'search_similar', search)
     monkeypatch.setattr(s3, 'save_json', save)
     with pytest.raises(evidence.RetrievalUnavailable, match='mapping sync unavailable') as exc:
-        evidence.collect(source['sid'], source['persona']['persona_id'])
+        evidence.collect(source['sid'], source['persona']['persona_id'], alpha_known_penalty=.5, beta_rarity_bonus=.3, coverage_min={'required': 4, 'total': 6})
     assert isinstance(exc.value.__cause__, RuntimeError if implemented else ConnectionError)
     assert exc.value.__cause__ is failure
     search.assert_not_called()
@@ -191,7 +193,7 @@ def test_search_rejects_empty_filter_values(client, value):
 
 def test_search_scoped_and_relevance_sort(inputs, retrieval, monkeypatch, client):
     seed(inputs, monkeypatch)
-    evidence.collect(inputs['sid'], 'CL0-P1')
+    evidence.collect(inputs['sid'], 'CL0-P1', alpha_known_penalty=.5, beta_rarity_bonus=.3, coverage_min={'required': 4, 'total': 6})
     filters = dict(cluster_id='CL0', persona_id='CL0-P1', context_id='CL0-P1-C1')
     response = client.post('/api/evidence/search', json={'sid': inputs['sid'], 'query': 'watch',
                                                         'filters': filters, 'sort_by': 'relevance'})
@@ -205,10 +207,10 @@ def test_search_scoped_and_relevance_sort(inputs, retrieval, monkeypatch, client
 
 def test_pinecone_failure_propagates_and_http_refuses(inputs, retrieval, monkeypatch, client):
     seed(inputs, monkeypatch)
-    evidence.collect(inputs['sid'], 'CL0-P1')
+    evidence.collect(inputs['sid'], 'CL0-P1', alpha_known_penalty=.5, beta_rarity_bonus=.3, coverage_min={'required': 4, 'total': 6})
     retrieval.side_effect = RuntimeError('index missing')
     with pytest.raises(evidence.RetrievalUnavailable, match='05'):
-        evidence.build_package(**inputs)
+        evidence.build_package(**inputs, alpha_known_penalty=.5, beta_rarity_bonus=.3, coverage_min={'required': 4, 'total': 6})
     response = client.post('/api/evidence/search', json={'sid': inputs['sid'], 'query': 'watch',
         'filters': dict(cluster_id='CL0', persona_id='CL0-P1', context_id='CL0-P1-C1')})
     assert response.status_code == 503
@@ -221,7 +223,7 @@ def test_scope_leak_is_rejected(inputs, retrieval):
     retrieval.side_effect = None
     retrieval.return_value = [dict(doc_id='foreign', cluster_id='CL9', persona_id='CL9-P1', context_id='CL9-P1-C1')]
     with pytest.raises(evidence.RetrievalUnavailable):
-        evidence.build_package(**inputs)
+        evidence.build_package(**inputs, alpha_known_penalty=.5, beta_rarity_bonus=.3, coverage_min={'required': 4, 'total': 6})
 
 
 def test_supplement_uses_same_required_filters(inputs, retrieval):
@@ -238,7 +240,7 @@ def test_session_b_golden(golden_classified, golden_clusters, golden_personas, g
         row for row in expected['evidence'] if row['context_id'] == kw['filters']['context_id']])
     result = evidence.build_package(sid=source['sid'], persona=golden_personas('b')['personas'][0],
         cluster=golden_clusters('b')['clusters'][0], records=source['records'],
-        actions=expected['actions'], known_insights=source['known_insights'])
+        actions=expected['actions'], known_insights=source['known_insights'], alpha_known_penalty=.5, beta_rarity_bonus=.3, coverage_min={'required': 4, 'total': 6})
     assert result['warnings'] == expected['warnings']
     for row, wanted in zip(result['evidence'], expected['evidence'], strict=True):
         assert row['doc_id'] == wanted['doc_id']
@@ -265,7 +267,7 @@ def test_lda_actions_are_deterministic_and_grounded(inputs):
 def test_rank_ties_are_doc_id_order_and_quality_not_clamped(inputs, retrieval):
     retrieval.side_effect = None
     retrieval.return_value = []
-    assert evidence.quality_score(1, 0, 1, True) == 1.3
+    assert evidence.quality_score(1, 0, 1, True, alpha_known_penalty=.5, beta_rarity_bonus=.3) == 1.3
     rows = [dict(doc_id='d2', relevance=.5, quality=.6), dict(doc_id='d1', relevance=.5, quality=.6)]
     result = evidence._rank(rows, 'quality')
     assert [r['doc_id'] for r in result] == ['d1', 'd2']
@@ -275,7 +277,7 @@ def test_rank_ties_are_doc_id_order_and_quality_not_clamped(inputs, retrieval):
 def test_unfilled_coverage_is_explicit_and_empty_search_is_bounded(inputs, retrieval):
     retrieval.side_effect = None
     retrieval.return_value = []
-    result = evidence.build_package(**inputs)
+    result = evidence.build_package(**inputs, alpha_known_penalty=.5, beta_rarity_bonus=.3, coverage_min={'required': 4, 'total': 6})
     assert result['evidence'] == []
     assert result['coverage'] == {'dims': [], 'min': 4}
     assert result['warnings'] == ['COVERAGE_BELOW_MIN']
@@ -287,12 +289,12 @@ def test_supplement_failure_is_not_swallowed(inputs, retrieval, monkeypatch):
     retrieval.return_value = []
     monkeypatch.setattr(evidence, 'supplement_search', Mock(side_effect=evidence.RetrievalUnavailable('unavailable')))
     with pytest.raises(evidence.RetrievalUnavailable):
-        evidence.build_package(**inputs)
+        evidence.build_package(**inputs, alpha_known_penalty=.5, beta_rarity_bonus=.3, coverage_min={'required': 4, 'total': 6})
 
 
 def test_unknown_context_rejected_before_retrieval(inputs, retrieval, monkeypatch, client):
     seed(inputs, monkeypatch)
-    evidence.collect(inputs['sid'], 'CL0-P1')
+    evidence.collect(inputs['sid'], 'CL0-P1', alpha_known_penalty=.5, beta_rarity_bonus=.3, coverage_min={'required': 4, 'total': 6})
     retrieval.reset_mock()
     response = client.post('/api/evidence/search', json={'sid': inputs['sid'], 'query': 'watch',
         'filters': dict(cluster_id='CL0', persona_id='CL0-P1', context_id='CL0-P1-C99')})

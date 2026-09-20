@@ -1,3 +1,4 @@
+from app.services.session_config import session_config, reject_overrides
 import threading
 from fastapi import APIRouter, Depends, HTTPException, Request
 
@@ -18,12 +19,13 @@ async def _reject_threshold_override(request: Request) -> None:
         raise HTTPException(status_code=422, detail="escalate_threshold is derived from alpha")
 
 
-@router.post("/train", dependencies=[Depends(_reject_threshold_override)])
+@router.post("/train", dependencies=[Depends(_reject_threshold_override), Depends(reject_overrides("alpha"))])
 def start_train(req: TrainRequest):
     sid = req.sid
     config = req.model_dump()
+    values = session_config(sid).training
     job_manager.set("train", sid, {"status": "running", "phase": "init", "progress": 0})
-    threading.Thread(target=lambda: train_models(config), daemon=True).start()
+    threading.Thread(target=lambda: train_models(config, **values), daemon=True).start()
     return {"sid": sid, "status": "started"}
 
 
