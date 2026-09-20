@@ -1,5 +1,6 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
+import SessionSaveBoundary from "@/components/SessionSaveBoundary";
 import TopBar from "@/components/TopBar";
 import StepBar from "@/components/StepBar";
 import ChatPanel from "@/components/ChatPanel";
@@ -43,7 +44,8 @@ export default function PipelineLayout({ children }: { children: React.ReactNode
   );
 
   return (
-    <div className="flex flex-col h-screen">
+    <SessionSaveBoundary>
+    <div className="flex flex-col h-full">
       <TopBar />
       <div className="flex flex-1 min-h-0">
         {/* Step sidebar */}
@@ -87,5 +89,6 @@ export default function PipelineLayout({ children }: { children: React.ReactNode
         )}
       </div>
     </div>
+    </SessionSaveBoundary>
   );
 }

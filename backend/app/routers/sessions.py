@@ -4,8 +4,7 @@ import secrets
 from fastapi import APIRouter
 
 from app.services.s3 import load_json, list_prefixes, delete_object
-from app.services import s3
-from app.services.registry import start_session
+from app.services import s3, session_body
 from app.jobs.manager import job_manager
 from app.models.schemas import SessionSaveRequest
 
@@ -79,16 +78,11 @@ def _normalize_known_insights(data: dict) -> tuple[dict, list[dict]]:
 def save_session(req: SessionSaveRequest):
     warnings = []
     try:
-        key = f"sessions/{req.sid}/session.json"
         data, warnings = _normalize_known_insights(req.data)
         # Unknown body existence fails closed. Only new sessions depend on the
         # live registry; pinning must finish before their first body write.
-        existing, version = s3.load_json_versioned(key)
-        if existing is None:
-            start_session(req.sid)
-            expected = None
-        else:
-            expected = version
+        observed = session_body.read(req.sid)
+        if observed.data is not None:
             # Sidecar diagnostics are best-effort: never block ongoing progress
             # or assign current settings to a legacy session.
             try:
@@ -97,7 +91,7 @@ def save_session(req: SessionSaveRequest):
             except Exception:
                 logger.exception("Unable to read registry snapshot for session %s", req.sid)
                 warnings.append({"code": "registry_snapshot_unavailable"})
-        s3.save_json_cas(key, data, expected)
+        session_body.commit(observed, data, allow_create=True)
         return {"status": "saved", "warnings": warnings}
     except s3.StorageConflict as e:
         return {"status": "error", "code": "storage_conflict", "error": str(e), "warnings": warnings}

@@ -1,3 +1,4 @@
+import { getSessionDraft, hydrateSessionDrafts } from "./sessionSaveState";
 import { getSession } from "@/lib/api";
 import type { Keyword, SessionData } from "@/lib/types";
 
@@ -44,7 +45,9 @@ export async function restoreSessionToStore(
   sid: string,
   store: StoreSetter,
 ): Promise<string> {
-  const resp = await getSession(sid);
+  const draft = getSessionDraft(sid);
+  if (draft) hydrateSessionDrafts();
+  const resp = draft ? { data: draft.data } : await getSession(sid);
   const d = (resp.data || resp) as Record<string, unknown>;
   const step = (d.step as string) || "start";
   store.setSession({

@@ -1,3 +1,5 @@
+import { beginSessionSave, finishSessionSave } from "./sessionSaveState";
+
 const API = process.env.NEXT_PUBLIC_API_URL || "";
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
@@ -11,8 +13,43 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 // Sessions
 export const listSessions = () => request<{ status: string; sessions: { sid: string; bk: string; step: string }[] }>("/sessions");
 export const getSession = (sid: string) => request<{ status: string; data: Record<string, unknown> }>(`/session/${sid}`);
-export const saveSession = (sid: string, data: Record<string, unknown>) =>
-  request("/save-session", { method: "POST", body: JSON.stringify({ sid, data }) });
+interface SaveResult { status: string; code?: string; warnings?: { code: string }[] }
+export class SessionSaveError extends Error {
+  constructor(message: string, public code?: string) { super(message); }
+}
+const saveQueues = new Map<string, Promise<SaveResult>>();
+export function saveSession(sid: string, data: Record<string, unknown>): Promise<SaveResult> {
+  const draft = beginSessionSave(sid, data);
+  const previous = saveQueues.get(sid);
+  const saving = (async () => {
+    try {
+      // Serialize this tab's writers. A failed predecessor also stops queued
+      // writes: they must not silently overwrite a conflicting remote save.
+      if (previous) await previous;
+      const result = await request<SaveResult>("/save-session", {
+        method: "POST", body: JSON.stringify({ sid, data: draft.data }),
+      });
+      if (result?.status !== "saved") {
+        throw Object.assign(new Error("Session save failed"), { code: result?.code });
+      }
+      finishSessionSave(draft);
+      return result;
+    } catch (cause) {
+      const code = (cause as { code?: string } | null)?.code;
+      const message = code === "storage_conflict"
+        ? "다른 요청이 먼저 저장했습니다. 현재 입력은 보관했습니다. 다시 저장하면 현재 입력으로 덮어쓸 수 있으니 먼저 내용을 내려받아 확인해 주세요."
+        : "저장하지 못했습니다. 현재 입력은 보관했습니다. 연결 상태를 확인한 뒤 다시 저장해 주세요.";
+      finishSessionSave(draft, { code, message });
+      throw new SessionSaveError(message, code);
+    }
+  })();
+  saveQueues.set(sid, saving);
+  // A forgotten await still publishes the shared error, without an unhandled
+  // rejection. Awaiting the original promise continues to reject and stops nav.
+  void saving.then(() => cleanup(), () => cleanup());
+  function cleanup() { if (saveQueues.get(sid) === saving) saveQueues.delete(sid); }
+  return saving;
+}
 export const deleteSession = (sid: string) => request(`/delete-session/${sid}`, { method: "DELETE" });
 
 // Keywords

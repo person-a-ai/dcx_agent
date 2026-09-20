@@ -26,7 +26,7 @@ interface SessionState {
   updateKeywordCategory: (id: number | string, newCat: string) => void;
   updateKeywordScore: (id: number | string, score: number, total: number) => void;
   removeKeyword: (id: number | string) => void;
-  setPendingKw: (kw: Keyword[], round: string) => void;
+  setPendingKw: (kw: Keyword[], round: string) => Promise<void>;
   clearPendingKw: () => void;
   setStep: (step: string) => void;
   reset: () => void;
@@ -94,12 +94,12 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       return { kw, sd };
     }),
 
-  setPendingKw: (kw, round) => {
+  setPendingKw: async (kw, round) => {
     set({ pendingKw: kw, lastRound: round });
     const { sid, sd } = get();
     if (sid && sd) {
       const updated = { ...sd, _pendingKw: kw, _lastRound: round };
-      saveSession(sid, updated);
+      await saveSession(sid, updated);
     }
   },
 

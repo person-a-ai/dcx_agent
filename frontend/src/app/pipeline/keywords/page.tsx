@@ -79,7 +79,7 @@ export default function KeywordsPage() {
       // Auto-collapse all if 10+ categories
       const allCats = new Set([...kw, ...filtered].map((k) => k.cat));
       if (allCats.size >= 10) setCollapsedCats(allCats);
-      store.setPendingKw(filtered, rd);
+      await store.setPendingKw(filtered, rd);
       if (sd) {
         const updated = { ...sd, step: rd, _pendingKw: filtered };
         store.setSession({ sd: updated, step: rd });

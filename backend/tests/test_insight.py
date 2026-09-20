@@ -75,32 +75,21 @@ def test_concurrent_confirm_preserves_both_appends(client, draft, golden_cam, mo
         "sid": "golden-a", "headline": "대기 부담을 줄인다", "cams": [golden_cam()],
     }).json()
     key = "sessions/golden-a/session.json"
-    stored = {key: deepcopy(s3.load_json(key))}
-    before = deepcopy(stored[key]["known_insights"])
-    load_json, save_json = s3.load_json, s3.save_json
+    before = deepcopy(s3.load_json(key)["known_insights"])
+    read = s3.load_json_versioned
     reads = Barrier(2)
     start = Barrier(2)
 
     def load(session_key):
-        if session_key != key:
-            return load_json(session_key)
-        snapshot = deepcopy(stored[key])
-        # Force stale reads without serialization; a lock lets only one reader
-        # reach this barrier, so the bounded wait must also allow that case.
-        try:
-            reads.wait(timeout=1)
-        except BrokenBarrierError:
-            pass
+        snapshot = read(session_key)
+        if session_key == key:
+            try:
+                reads.wait(timeout=1)
+            except BrokenBarrierError:
+                pass
         return snapshot
 
-    def save(session_key, data):
-        if session_key == key:
-            stored[key] = deepcopy(data)
-        else:
-            save_json(session_key, data)
-
-    monkeypatch.setattr(s3, "load_json", load)
-    monkeypatch.setattr(s3, "save_json", save)
+    monkeypatch.setattr(s3, "load_json_versioned", load)
 
     def confirm(item):
         start.wait(timeout=5)
@@ -111,7 +100,7 @@ def test_concurrent_confirm_preserves_both_appends(client, draft, golden_cam, mo
         responses = list(pool.map(confirm, [draft, second]))
     assert all(response.status_code == 200 for response in responses)
     assert [response.json()["status"] for response in responses] == ["confirmed", "confirmed"]
-    saved = stored[key]
+    saved = s3.load_json_strict(key)
     assert saved["bk"] == "preserved"
     assert saved["known_insights"][:len(before)] == before
     assert sorted(saved["known_insights"][len(before):], key=lambda item: item["id"]) == sorted(
@@ -285,11 +274,13 @@ from app.services import insight, s3
 
 item, peer, mode, rank = sys.argv[1:]
 root = s3._DATA_DIR
-load, save = s3.load_json, s3.save_json
+load = s3.load_json_versioned
 first = True
 if mode == "remote":
-    # Shared disk stands in for object storage; disable the production flock.
-    s3._USE_LOCAL = False
+    # Exercise CAS without the insight process lock, as on remote storage.
+    # Storage and CAS remain real local disk operations.
+    from contextlib import nullcontext
+    insight._session_write_lock = lambda sid: nullcontext()
 
 def synchronized_load(key):
     global first
@@ -308,15 +299,7 @@ def synchronized_load(key):
                 time.sleep(.005)
     return snapshot
 
-def serialized_save(key, data):
-    # Serialize individual file writes only, like atomic object PUTs; this does
-    # not protect read/modify/write and reproduces lost updates in old code.
-    with (root / "test-write.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        save(key, data)
-
-s3.load_json = synchronized_load
-s3.save_json = serialized_save
+s3.load_json_versioned = synchronized_load
 assert insight.confirm("golden-a", item)["status"] == "confirmed"
 (root / (item + ".done")).touch()
 '''
@@ -346,55 +329,65 @@ assert insight.confirm("golden-a", item)["status"] == "confirmed"
         assert insight.get_artifact("insights", "golden-a", item)["status"] == "confirmed"
 
 
-@pytest.mark.parametrize("collision", ["before_write", "after_write"])
+@pytest.mark.parametrize("collision", ["after_read", "before_cas"])
 def test_confirm_retries_remote_changes(draft, monkeypatch, collision):
-    monkeypatch.setattr(s3, "_USE_LOCAL", False)
+    from contextlib import nullcontext
+    monkeypatch.setattr(insight, "_session_write_lock", lambda sid: nullcontext())
     key = "sessions/golden-a/session.json"
-    load, save = s3.load_json, s3.save_json
-    before = load(key)
+    read, cas = s3.load_json_versioned, s3.save_json_cas
+    before = s3.load_json_strict(key)
     calls = 0
     other = {"id": "IN-other", "text": "Other process"}
 
-    def load_with_collision(path):
+    def change():
+        changed = deepcopy(before)
+        changed["known_insights"].append(other)
+        changed["bk"] = "concurrent edit"
+        s3.save_json(key, changed)
+
+    def load(path):
         nonlocal calls
+        result = read(path)
         if path == key:
             calls += 1
-            if calls == (2 if collision == "before_write" else 3):
-                changed = deepcopy(before)
-                changed["known_insights"].append(other)
-                changed["bk"] = "concurrent edit"
-                save(key, changed)
-        return load(path)
+            if calls == 1 and collision == "after_read":
+                change()
+        return result
 
-    monkeypatch.setattr(s3, "load_json", load_with_collision)
+    def write(path, data, token):
+        if path == key and calls == 1 and collision == "before_cas":
+            change()
+        return cas(path, data, token)
+
+    monkeypatch.setattr(s3, "load_json_versioned", load)
+    monkeypatch.setattr(s3, "save_json_cas", write)
     assert insight.confirm("golden-a", draft["insight_id"])["status"] == "confirmed"
-    saved = load(key)
+    assert calls == 2
+    saved = s3.load_json(key)
     assert saved["bk"] == "concurrent edit"
     assert saved["known_insights"] == before["known_insights"] + [
         other, {"id": draft["insight_id"], "text": draft["headline"]}]
-    assert calls == (6 if collision == "after_write" else 5)
 
 
 def test_confirm_retry_exhaustion_leaves_artifact_draft(draft, monkeypatch):
-    monkeypatch.setattr(s3, "_USE_LOCAL", False)
     key = "sessions/golden-a/session.json"
-    load = s3.load_json
+    read = s3.load_json_versioned
     calls = 0
 
     def changing_load(path):
         nonlocal calls
-        data = load(path)
+        data, token = read(path)
         if path == key:
             calls += 1
-            data["revision"] = calls
-        return data
+            changed = {**data, "revision": calls}
+            s3.save_json(key, changed)
+        return data, token
 
-    monkeypatch.setattr(s3, "load_json", changing_load)
+    monkeypatch.setattr(s3, "load_json_versioned", changing_load)
     with pytest.raises(RuntimeError, match="Session changed during confirmation"):
         insight.confirm("golden-a", draft["insight_id"])
-    assert calls == 2 * insight._SESSION_WRITE_ATTEMPTS
+    assert calls == insight._SESSION_WRITE_ATTEMPTS
     assert insight.get_artifact("insights", "golden-a", draft["insight_id"])["status"] == "draft"
-    assert draft["insight_id"] not in {row["id"] for row in load(key)["known_insights"]}
-    # Failure releases the process lock; a subsequent request can succeed.
-    monkeypatch.setattr(s3, "load_json", load)
+    assert draft["insight_id"] not in {row["id"] for row in s3.load_json(key)["known_insights"]}
+    monkeypatch.setattr(s3, "load_json_versioned", read)
     assert insight.confirm("golden-a", draft["insight_id"])["status"] == "confirmed"

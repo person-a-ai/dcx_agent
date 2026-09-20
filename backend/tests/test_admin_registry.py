@@ -662,7 +662,7 @@ def test_failed_body_save_retains_pin_for_retry(client, monkeypatch, persisted):
 @pytest.mark.parametrize('legacy', [False, True])
 @pytest.mark.parametrize('sidecar_failure', [False, True])
 def test_existing_save_bypasses_registry_initialization(client, monkeypatch, legacy, sidecar_failure):
-    from app.routers import sessions
+    from app.services import session_body
 
     sid = 'ongoing'
     if not legacy:
@@ -678,7 +678,7 @@ def test_existing_save_bypasses_registry_initialization(client, monkeypatch, leg
             raise OSError('sidecar unavailable')
         return original(key)
 
-    monkeypatch.setattr(sessions, 'start_session', forbidden)
+    monkeypatch.setattr(session_body, 'start_session', forbidden)
     monkeypatch.setattr(registry.Registry, '_state', forbidden)
     monkeypatch.setattr(s3, 'load_json_strict', read)
     result = client.post('/save-session', json={'sid': sid, 'data': {'step': 2}}).json()

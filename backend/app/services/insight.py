@@ -8,11 +8,10 @@ session, BEFORE T4 embedding/T8 collection. There is no global knowledge key.
 T9 is not present in this lane. grade_sentence uses Action-scoped lexical
 retrieval and query-token overlap; replace the retrieve boundary with T9's
 retriever when integrated. Grades follow the golden confirmed/speculated enum.
-Local confirmation/inheritance writes serialize across processes sharing the
-data directory. S3 retries detected session changes, but without CAS this is
-best effort: a writer can still race between the final read and the write.
-Other session writers must use the same lock; concept writes need their own
-serialization.
+Local confirmation/inheritance serializes artifact updates across processes.
+All session bodies use session_body's strict read/CAS protocol shared with saves.
+CAS conflicts retry the merge; absence and storage errors fail before confirmation.
+Concept writes need their own serialization.
 """
 
 from copy import deepcopy
@@ -27,7 +26,7 @@ from weakref import WeakValueDictionary
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.services import s3
+from app.services import s3, session_body
 
 
 Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$", max_length=128)]
@@ -168,7 +167,7 @@ def _identifier(value):
 
 def _session(sid):
     key = f"sessions/{_identifier(sid)}/session.json"
-    data = s3.load_json(key)
+    data = s3.load_json_strict(key)
     if data is None:
         raise FileNotFoundError(f"Session not found: {sid}")
     return key, data
@@ -195,14 +194,14 @@ def _merge_known(sid, entries):
     # Bound storage requests under sustained contention. Exhaustion must not
     # mark the artifact confirmed; callers can retry the idempotent operation.
     for _ in range(_SESSION_WRITE_ATTEMPTS):
-        key, snapshot = _session(sid)
-        merged = deepcopy(snapshot)
+        observed = session_body.read(_identifier(sid), require_existing=True)
+        merged = deepcopy(observed.data)
         _append_known(merged, entries)
-        if s3.load_json(key) != snapshot:
+        try:
+            session_body.commit(observed, merged)
+        except s3.StorageConflict:
             continue
-        s3.save_json(key, merged)
-        if s3.load_json(key) == merged:
-            return merged
+        return merged
     raise RuntimeError(f"Session changed during confirmation; retry: {sid}")
 
 
