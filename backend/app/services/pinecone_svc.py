@@ -8,6 +8,17 @@ from app.services.voyage import get_embeddings
 DOCUMENT_NAMESPACE = ""  # Preserve searches against existing document vectors.
 
 
+def update_context_mappings(sid: str, mappings: list[dict]) -> None:
+    """T4 boundary: update document scopes before evidence retrieval.
+
+    Each mapping contains doc_id, cluster_id, persona_id and context_id.
+    Implementations must resolve document IDs to indexed vectors, preserve other
+    metadata, and return only when all mappings are visible to scoped searches.
+    Missing documents or unsuccessful updates must raise, never silently succeed.
+    """
+    raise NotImplementedError('T4 document-context metadata updates are unavailable')
+
+
 def index_name_for(sid: str) -> str:
     """Preserve lossless names; isolate lossy names with a hash prefix.
 
