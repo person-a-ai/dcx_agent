@@ -1,7 +1,7 @@
 """Versioned configuration using the existing s3 storage abstraction.
 
-T12b must call start_session(sid) BEFORE saving a new session, then consume only
-for_session(sid). Existing sessions cannot be silently assigned today's config.
+The save-session route calls start_session(sid) before saving the session body.
+T12b must consume for_session(sid). Existing sessions cannot be silently assigned today's config.
 Snapshots are separate session sidecars so ordinary session saves cannot replace
 configuration. No snapshot update/delete operation is exposed.
 
@@ -24,6 +24,7 @@ from app.services import s3
 
 _STATE_KEY = 'admin/registry.json'
 _LOCK = RLock()
+_PROVISIONAL_MEANING = '잠정은 기본값이 아니라 실측으로 정해질 값이라는 뜻입니다.'
 
 
 class MissingSnapshot(ValueError):
@@ -32,7 +33,7 @@ class MissingSnapshot(ValueError):
 
 def _constant(value, step, description, kind, bounds):
     return dict(value=value, step=step, description=description, type=kind,
-                range=bounds, provisional=True)
+                range=bounds, provisional=True, provisional_meaning=_PROVISIONAL_MEANING)
 
 
 def _defaults():
@@ -128,6 +129,11 @@ class Registry:
             or not all(isinstance(key, str) for key in state['applied_audits'])
         ):
             raise RuntimeError('Invalid audit history')
+        # Supply the API explanation for pre-existing registries as well, without
+        # a migration write/version bump or changing any pinned session sidecar.
+        for item in state['constants']['items'].values():
+            if item.get('provisional'):
+                item['provisional_meaning'] = _PROVISIONAL_MEANING
         return state, version
 
     def _state(self):

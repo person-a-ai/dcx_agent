@@ -223,6 +223,107 @@ def test_session_save_cannot_replace_sidecar(client):
     assert registry.for_session('saved') == snapshot
 
 
+def test_save_session_pins_config_through_real_api(client, monkeypatch):
+    response = client.post('/save-session', json={'sid': 'api-old', 'data': {'step': 1}})
+    assert response.json() == {'status': 'saved', 'warnings': []}
+    snapshot = s3.load_json_strict('sessions/api-old/registry.json')
+    assert snapshot is not None
+    original_bytes = (s3._DATA_DIR / 'sessions/api-old/registry.json').read_bytes()
+    prompt = snapshot['prompts']['cam.describe']['template']
+    assert client.put('/api/admin/constants', json={'updates': {'alpha': .07}}).status_code == 200
+    assert client.put('/api/admin/prompts', json={
+        'updates': {'cam.describe': prompt + '\nBe concise.'}}).status_code == 200
+
+    # Even an identical rewrite is forbidden on a subsequent save.
+    original_cas = s3.save_json_cas
+
+    def no_rewrite(key, *args, **kwargs):
+        assert key != 'sessions/api-old/registry.json'
+        return original_cas(key, *args, **kwargs)
+
+    monkeypatch.setattr(s3, 'save_json_cas', no_rewrite)
+    assert client.post('/save-session', json={
+        'sid': 'api-old', 'data': {'step': 2}}).json() == {'status': 'saved', 'warnings': []}
+    assert s3.load_json_strict('sessions/api-old/session.json') == {'step': 2}
+    assert (s3._DATA_DIR / 'sessions/api-old/registry.json').read_bytes() == original_bytes
+    old = client.get('/api/session/api-old/registry').json()
+    assert old == snapshot
+    assert (old['constants_version'], old['prompt_set']) == (1, 1)
+    assert old['constants']['alpha']['value'] == .03
+    assert old['prompts']['cam.describe']['template'] == prompt
+
+    assert client.post('/save-session', json={
+        'sid': 'api-new', 'data': {'step': 1}}).json() == {'status': 'saved', 'warnings': []}
+    new = client.get('/api/session/api-new/registry').json()
+    assert (new['constants_version'], new['prompt_set']) == (2, 2)
+    assert new['constants']['alpha']['value'] == .07
+    assert new['prompts']['cam.describe']['template'] == prompt + '\nBe concise.'
+
+
+def test_save_legacy_session_preserves_data_without_rebinding(client):
+    s3.save_json('sessions/legacy/session.json', {'step': 1})
+    response = client.post('/save-session', json={'sid': 'legacy', 'data': {'step': 2}})
+    assert response.json() == {'status': 'saved', 'warnings': [{'code': 'registry_snapshot_missing'}]}
+    assert s3.load_json_strict('sessions/legacy/session.json') == {'step': 2}
+    assert s3.load_json_strict('sessions/legacy/registry.json') is None
+    assert client.get('/api/session/legacy/registry').status_code == 409
+
+
+@pytest.mark.parametrize('failure', ['read', 'list', 'state', 'write'])
+def test_save_session_snapshot_failure_does_not_lose_data(client, monkeypatch, failure):
+    def unavailable(*args, **kwargs):
+        raise OSError('snapshot storage unavailable')
+
+    method = {'read': 'load_json_strict', 'list': 'list_objects_strict',
+              'state': 'load_json_versioned', 'write': 'save_json_cas'}[failure]
+    with monkeypatch.context() as m:
+        m.setattr(s3, method, unavailable)
+        body = client.post('/save-session', json={
+            'sid': 'failed-pin', 'data': {'step': 1, 'known_insights': []}}).json()
+    assert body == {'status': 'saved', 'warnings': [
+        {'code': 'known_insights_out_of_range', 'count': 0, 'expected': [5, 10]},
+        {'code': 'registry_snapshot_unavailable'}]}
+    assert s3.load_json_strict('sessions/failed-pin/session.json') == {'step': 1, 'known_insights': []}
+    assert s3.load_json_strict('sessions/failed-pin/registry.json') is None
+    assert client.put('/api/admin/constants', json={'updates': {'alpha': .07}}).status_code == 200
+    assert client.post('/save-session', json={
+        'sid': 'failed-pin', 'data': {'step': 2}}).json() == {
+            'status': 'saved', 'warnings': [{'code': 'registry_snapshot_missing'}]}
+    assert client.get('/api/session/failed-pin/registry').status_code == 409
+
+
+def test_save_session_ambiguous_snapshot_write_keeps_original(client, monkeypatch):
+    original = s3.save_json_cas
+
+    def ambiguous(*args, **kwargs):
+        original(*args, **kwargs)
+        raise OSError('response lost')
+
+    with monkeypatch.context() as m:
+        m.setattr(s3, 'save_json_cas', ambiguous)
+        assert client.post('/save-session', json={'sid': 'ambiguous', 'data': {'step': 1}}).json() == {
+            'status': 'saved', 'warnings': [{'code': 'registry_snapshot_unavailable'}]}
+    snapshot = s3.load_json_strict('sessions/ambiguous/registry.json')
+    assert snapshot is not None
+    client.put('/api/admin/constants', json={'updates': {'alpha': .07}})
+    assert client.post('/save-session', json={
+        'sid': 'ambiguous', 'data': {'step': 2}}).json() == {'status': 'saved', 'warnings': []}
+    assert client.get('/api/session/ambiguous/registry').json() == snapshot
+
+
+@pytest.mark.parametrize('persisted', [False, True])
+def test_constants_get_explains_provisional_even_for_existing_state(client, persisted):
+    if persisted:
+        state = registry._defaults()
+        for item in state['constants']['items'].values():
+            item.pop('provisional_meaning', None)
+        s3.save_json('admin/registry.json', state)
+    body = client.get('/api/admin/constants').json()
+    for item in body['items'].values():
+        assert item['provisional'] is True
+        assert item['provisional_meaning'] == '잠정은 기본값이 아니라 실측으로 정해질 값이라는 뜻입니다.'
+
+
 @pytest.mark.parametrize('sid', ['../escape', '', 'a/b', '..', 'a.b'])
 def test_invalid_session_key_rejected(sid):
     with pytest.raises(ValueError):

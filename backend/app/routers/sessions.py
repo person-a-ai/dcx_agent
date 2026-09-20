@@ -1,12 +1,15 @@
 import json
+import logging
 import secrets
 from fastapi import APIRouter
 
 from app.services.s3 import save_json, load_json, list_prefixes, delete_object
+from app.services.registry import MissingSnapshot, start_session
 from app.jobs.manager import job_manager
 from app.models.schemas import SessionSaveRequest
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def _normalize_known_insights(data: dict) -> tuple[dict, list[dict]]:
@@ -77,6 +80,16 @@ def save_session(req: SessionSaveRequest):
     try:
         key = f"sessions/{req.sid}/session.json"
         data, warnings = _normalize_known_insights(req.data)
+        # Pin before the first body write; start_session never overwrites a pin.
+        # Configuration outages must not lose pipeline progress. A body saved
+        # without a pin remains explicitly unpinned, even after storage recovers.
+        try:
+            start_session(req.sid)
+        except MissingSnapshot:
+            warnings.append({"code": "registry_snapshot_missing"})
+        except Exception:
+            logger.exception("Unable to initialize registry snapshot for session %s", req.sid)
+            warnings.append({"code": "registry_snapshot_unavailable"})
         save_json(key, data)
         return {"status": "saved", "warnings": warnings}
     except Exception as e:
